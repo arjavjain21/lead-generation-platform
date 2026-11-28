@@ -2081,7 +2081,7 @@
                 <div class="filters">
                     <div class="filter-group">
                         <label>Max Companies</label>
-                        <input type="number" id="tamMaxCompanies" min="1" max="10000" value="500">
+                        <input type="number" id="tamMaxCompanies" min="1" max="100000" value="500">
                         <span class="field-helper">Hard cap — the run stops here (also the cost ceiling)</span>
                     </div>
                     <div class="filter-group">
@@ -2700,6 +2700,11 @@
                         <option value="search">🔎 Search</option>
                         <option value="restart">↻ Restart</option>
                     </select>
+                </div>
+                <div style="display:flex;gap:0.4rem;margin-bottom:0.6rem;align-items:center;">
+                    <span style="font-size:0.8rem;color:var(--gray-500);">View:</span>
+                    <button type="button" class="filter-tab active" id="tamMineToggle" data-mine="team" onclick="toggleMyJobs('team')">All Team Jobs</button>
+                    <button type="button" class="filter-tab" id="tamMineToggleMine" data-mine="mine" onclick="toggleMyJobs('mine')">My Jobs</button>
                 </div>
                 <input type="text" id="enrichmentSearchInput" placeholder="Search by filename, job ID, or status..."
                        style="width:100%;padding:0.5rem 0.75rem;border:1px solid var(--gray-300);border-radius:6px;margin-bottom:0.75rem;font-size:0.85rem;">
@@ -6023,7 +6028,7 @@ example.org,Jane Doe</pre>
             if (titlesInclude.length) people.job_title_include = titlesInclude;
             const payload = {
                 seed_companies: seeds, company, people,
-                max_companies: Math.min(Math.max(parseInt(document.getElementById('tamMaxCompanies').value, 10) || 500, 1), 10000),
+                max_companies: Math.min(Math.max(parseInt(document.getElementById('tamMaxCompanies').value, 10) || 500, 1), 100000),
                 sources: _tamSourcesPayload(),
                 budget_mode: _tamBudgetMode()
             };
@@ -6108,8 +6113,9 @@ example.org,Jane Doe</pre>
             const payload = {
                 company,
                 people,
-                max_companies: Math.min(Math.max(parseInt(document.getElementById('tamMaxCompanies').value, 10) || 500, 1), 10000),
-                sources: _tamSourcesPayload()
+                max_companies: Math.min(Math.max(parseInt(document.getElementById('tamMaxCompanies').value, 10) || 500, 1), 100000),
+                sources: _tamSourcesPayload(),
+                budget_mode: _tamBudgetMode()
             };
             if (document.getElementById('tamChainEnrich').checked) {
                 payload.create_enrichment_job = true;
@@ -7745,6 +7751,9 @@ example.org,Jane Doe</pre>
                 if (enrichmentSourceFilter) {
                     params.set('source', enrichmentSourceFilter);
                 }
+                if (localStorage.getItem('tamJobsView') === 'mine') {
+                    params.set('mine', 'true');
+                }
                 const res = await fetch('/api/enrichment/jobs?' + params, { headers: { 'Authorization': 'Bearer ' + token } });
                 if (res.ok) {
                     const data = await res.json();
@@ -7800,6 +7809,23 @@ example.org,Jane Doe</pre>
             loadJobs();
         }
         // Source filter (server-side; resets to page 1 and re-fetches).
+        let enrichmentJobsMineView = localStorage.getItem('tamJobsView') === 'mine';
+        function toggleMyJobs(view) {
+            enrichmentJobsMineView = view === 'mine';
+            localStorage.setItem('tamJobsView', view);
+            const t1 = document.getElementById('tamMineToggle'), t2 = document.getElementById('tamMineToggleMine');
+            if (t1) t1.classList.toggle('active', view === 'team');
+            if (t2) t2.classList.toggle('active', view === 'mine');
+            enrichmentCurrentPage = 1;
+            loadJobs();
+        }
+        (function restoreJobsView() {
+            const v = localStorage.getItem('tamJobsView') || 'team';
+            const t1 = document.getElementById('tamMineToggle'), t2 = document.getElementById('tamMineToggleMine');
+            if (t1) t1.classList.toggle('active', v === 'team');
+            if (t2) t2.classList.toggle('active', v === 'mine');
+        })();
+
         function setEnrichmentSource(val) {
             enrichmentSourceFilter = val || '';
             enrichmentCurrentPage = 1;
@@ -8254,7 +8280,11 @@ example.org,Jane Doe</pre>
                         // The chained contacts job (tam_chain) DOES use the
                         // normal waterfall — keep providers there, labelled.
                         const _tamProvidersHtml = '<div class="job-providers" style="font-size: 0.75rem; margin-top: 4px;">'
-                            + '<div style="color: #1e40af;"><strong>Source:</strong> ' + (job.source_type === 'tam_flow' ? 'Blitz company search (TAM by People)' : 'Contacts phase — normal enrichment waterfall') + '</div>'
+                            + '<div style="color: #1e40af;"><strong>Source:</strong> ' + (job.source_type === 'tam_flow'
+                                ? ('TAM discovery — ' + (job.tam_sources
+                                      ? job.tam_sources.split(',').join(' + ') + (job.tam_budget_mode === 'adaptive' ? ' (adaptive)' : '')
+                                      : 'Blitz (legacy run)'))
+                                : 'Contacts phase — normal enrichment waterfall') + '</div>'
                             + '</div>';
                         let actions = '';
                         if (job.status === 'done') {
@@ -8411,7 +8441,7 @@ example.org,Jane Doe</pre>
                             _isTamFlow ? [
                                 new Date(job.created_at).toLocaleString(),
                                 (job.result_count || 0) + ' companies' + (job.status === 'done' ? '' : ' so far'),
-                                (job.processed || 0) + ' pages',
+                                job.tam_sources ? (job.tam_sources.split(',').length + ' source' + (job.tam_sources.split(',').length > 1 ? 's' : '')) : '',
                             ] : (job.source_type === 'verify') ? [
                                 new Date(job.created_at).toLocaleString(),
                                 (job.processed||0) + '/' + (job.total||0) + ' emails checked',
@@ -9457,6 +9487,7 @@ example.org,Jane Doe</pre>
         window.toggleEnrichmentFileReady = toggleEnrichmentFileReady;
         // Source filter.
         window.setEnrichmentSource = setEnrichmentSource;
+        window.toggleMyJobs = toggleMyJobs;
         window.downloadScraperJob = downloadScraperJob;
         window.downloadScraperPartial = downloadScraperPartial;
         window.downloadScraperShard = downloadScraperShard;

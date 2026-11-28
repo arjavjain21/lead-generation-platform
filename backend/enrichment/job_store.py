@@ -49,6 +49,8 @@ class EnrichmentJobStore(JobStoreBase):
         dedupe_skipped_domains: str = "",
         source_type: str = "",
         website_only: bool = False,
+        tam_sources: str = "",
+        tam_budget_mode: str = "",
         display_name: str = "",
     ) -> None:
         """Create a new enrichment job.
@@ -90,6 +92,8 @@ class EnrichmentJobStore(JobStoreBase):
             dedupe_skipped_domains=dedupe_skipped_domains,
             source_type=source_type,
             website_only=website_only,
+            tam_sources=tam_sources,
+            tam_budget_mode=tam_budget_mode,
             display_name=display_name,
         )
 

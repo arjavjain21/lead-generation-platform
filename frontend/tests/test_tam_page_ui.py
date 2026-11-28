@@ -107,7 +107,7 @@ def test_jobs_card_renders_tam_vocabulary(html):
     assert "_isTamFlow && job.status === 'done'" in html
     assert "No companies matched" in html
     # Providers block swaps to a single Source line for TAM jobs.
-    assert "Blitz company search (TAM by People)" in html
+    assert "TAM discovery" in html  # 2026-11-27: label shows REAL sources now
     # Job titles may come from display_name (what was submitted) — it must
     # stay FIRST in the fallback chain (2026-09-28 naming feature).
     assert "job.display_name || ctx.title || job.display_filename" in html

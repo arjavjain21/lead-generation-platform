@@ -333,3 +333,43 @@ async def find_email(
 
     logger.error("WizLeads lookup failed for %s / %s after all retries", first_name, normalized_website)
     return None
+
+
+# ---------------------------------------------------------------------------
+# Standalone email verification (AM feedback 2026-11-27, Gaius/Adnan).
+# GET /email/verify-email?email=… — status ∈ valid|invalid|unknown|error,
+# provider (SEG name), catchall YES/NO/UNKNOWN. Separate plan surface from
+# the email-finder lane; env kill switch ENABLE_WIZLEADS_VERIFY (default
+# off until the bounded benchmark is approved).
+# ---------------------------------------------------------------------------
+
+def verify_enabled() -> bool:
+    return os.environ.get("ENABLE_WIZLEADS_VERIFY", "false").lower() == "true"
+
+
+async def verify_email(client: httpx.AsyncClient, email: str) -> dict[str, Any]:
+    """Verify one address via WizLeads. Never raises on status outcomes;
+    returns {status, provider, catchall, message}. Network/auth errors
+    return status='error' (callers treat as no-evidence)."""
+    if not verify_enabled():
+        return {"status": "error", "message": "wizleads verification disabled"}
+    try:
+        resp = await client.get(
+            f"{_BASE_URL}/email/verify-email",
+            params={"email": email},
+            headers=_headers(),
+            timeout=30.0,
+        )
+        if resp.status_code == 402:
+            return {"status": "error", "message": "insufficient credits"}
+        if resp.status_code >= 400:
+            return {"status": "error", "message": f"http {resp.status_code}"}
+        data = resp.json()
+        return {
+            "status": str(data.get("status") or "unknown").lower(),
+            "provider": data.get("provider") or "",
+            "catchall": str(data.get("catchall") or "UNKNOWN").upper(),
+            "message": data.get("message") or "",
+        }
+    except Exception as exc:
+        return {"status": "error", "message": str(exc)[:200]}

@@ -239,6 +239,8 @@ async def verify_batch(
         "unavailable": 0,
     }
 
+    _final_class: dict[str, str] = {}
+    _promotions: dict[str, dict[str, Any]] = {}
     async with asyncio.Semaphore(VERIFY_CONCURRENCY):
         async def _one(original: str, email_norm: str) -> None:
             cached = None if recheck else _get_cached(conn, email_norm)
@@ -262,9 +264,40 @@ async def verify_batch(
                     counters["unavailable"] += 1
             classification, _deliverable = classify(code, allow_catch_all)
             counters[classification] = counters.get(classification, 0) + 1
+            _final_class[email_norm] = classification
             if on_result is not None:
                 on_result(original, email_norm, classification, VERIFIER_NAME,
                           code, message, verified_at, cache_hit)
+
+        # Secondary catch-all resolution (AM feedback 2026-11-27): after the
+        # primary verdict, catch_all rows get ONE WizLeads check (env-gated,
+        # default OFF). Conservative policy — promotion requires BOTH
+        # MailTester mb AND WizLeads status=valid AND catchall=NO; anything
+        # else keeps catch_all (never demotes to invalid on WizLeads' word
+        # alone). Evidence is recorded regardless.
+        async def _secondary(original: str, email_norm: str, classification: str) -> None:
+            if classification != CLASS_CATCH_ALL:
+                return
+            from . import wizleads_client as _wl
+            if not _wl.verify_enabled():
+                return
+            try:
+                res = await _wl.verify_email(_shared_client(), original)
+            except Exception:
+                return
+            counters[f"wizleads_{res.get('status', 'error')}"] = (
+                counters.get(f"wizleads_{res.get('status', 'error')}", 0) + 1)
+            if (res.get("status") == "valid" and res.get("catchall") == "NO"):
+                counters["catch_all"] -= 1
+                counters["verified"] += 1
+                counters.setdefault("secondary_promotions", 0)
+                counters["secondary_promotions"] += 1
+                _promotions[email_norm] = {
+                    "secondary_verifier": "wizleads",
+                    "secondary_status": res.get("status", ""),
+                    "secondary_catchall": res.get("catchall", ""),
+                    "secondary_provider": res.get("provider", ""),
+                }
 
         tasks = []
         for original, email_norm in emails:
@@ -273,6 +306,18 @@ async def verify_batch(
             tasks.append(_one(original, email_norm))
         if tasks:
             await asyncio.gather(*tasks)
+        # Secondaries run AFTER primaries (classification is final then).
+        if any(c == CLASS_CATCH_ALL for c in _final_class.values()):
+            await asyncio.gather(*(
+                _secondary(o, n, _final_class.get(n, ""))
+                for o, n in emails
+                if _final_class.get(n, "") == CLASS_CATCH_ALL
+            ))
+        # Promotion evidence lands on the caller's rows (on_result already
+        # fired with the primary verdict — the runner's CSV re-reads via
+        # _write_full_csv; here we expose the evidence on the summary).
+        if _promotions:
+            counters["secondary_evidence"] = len(_promotions)
 
     # Precise sendability denominator: definitive verdicts only (exclude
     # unavailable) — reconciliation math must never count outages as votes.

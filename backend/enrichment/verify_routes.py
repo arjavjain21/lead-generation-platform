@@ -41,11 +41,51 @@ def _output_dir() -> Path:
     return Path(_routes.OUTPUT_DIR)
 
 
+
+
+def _load_upload_rows(upload_id: str, email_col: Optional[str]):
+    """Read the uploaded CSV, auto-detect the email column, return
+    (rows_with_all_columns, header, email_col_name). Raises 404/400."""
+    upload_path = _upload_dir() / f"{upload_id}.csv"
+    if not upload_path.exists():
+        raise HTTPException(status_code=404, detail="Upload not found.")
+    import csv as _csv
+    with open(upload_path, newline="", encoding="utf-8-sig") as f:
+        reader = _csv.DictReader(f)
+        header = reader.fieldnames or []
+        rows = [dict(r) for r in reader]
+    if not rows:
+        raise HTTPException(status_code=400, detail="Uploaded file has no data rows.")
+    col = email_col or next(
+        (c for c in header if c and c.strip().lower() in
+         ("email", "email address", "work email", "work_email", "email_address")),
+        None) or next((c for c in header if c and "@" in str(rows[0].get(c) or "")), None)
+    if not col:
+        raise HTTPException(
+            status_code=400,
+            detail="Could not detect an email column — pass email_col explicitly.",
+        )
+    return rows, header, col
+
+
+def _upload_dir() -> Path:
+    from . import routes as _routes
+    return Path(_routes.UPLOAD_DIR)
+
+
 class VerifyRequest(BaseModel):
     emails: Optional[list[str]] = Field(default=None, max_length=verify_flow.BATCH_MAX_EMAILS)
     allow_catch_all: bool = False  # sendability policy only — never hides rows
     recheck: bool = False  # bypass the raw-facts cache (still stores fresh results)
     job_name: Optional[str] = None
+    # AM feedback 2026-11-27 (Gaius): uploaded files keep their columns.
+    # upload_id of the already-uploaded CSV (POST /api/enrichment/upload);
+    # email_col optional override (auto-detected when omitted). The job then
+    # writes TWO files: the legacy verification-only CSV (unchanged contract)
+    # and <job_id>_full.csv = every original row, original column order,
+    # verification metadata appended. Download via ?variant=full.
+    upload_id: Optional[str] = None
+    email_col: Optional[str] = None
 
 
 @router.post("/verify")
@@ -53,6 +93,27 @@ async def verify_emails_endpoint(
     req: VerifyRequest,
     current_user: dict = Depends(auth.get_current_user_with_api_key),
 ):
+    # Upload-based verification (AM feedback 2026-11-27): preserve every
+    # original column/row; verification work is deduped by normalized email
+    # and joined back by a stable row->norm mapping.
+    if req.upload_id:
+        orig_rows, header, email_col = _load_upload_rows(req.upload_id, req.email_col)
+        emails_raw = [str(r.get(email_col) or "").strip() for r in orig_rows]
+        emails_raw = [e for e in emails_raw if e]
+        if not emails_raw:
+            raise HTTPException(status_code=400, detail="No usable email values in the detected column.")
+        if len(set(e.lower() for e in emails_raw)) > verify_flow.BATCH_MAX_EMAILS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Maximum {verify_flow.BATCH_MAX_EMAILS} unique emails per batch.",
+            )
+        pairs, dropped = verify_flow.dedupe_emails(emails_raw)
+        return await _start_verify_job(
+            pairs, dropped, req.allow_catch_all, req.recheck, req.job_name,
+            current_user, source_job_id="",
+            full_context={"rows": orig_rows, "header": header, "email_col": email_col},
+        )
+
     emails_raw = [e for e in (req.emails or []) if str(e or "").strip()]
     if not emails_raw:
         raise HTTPException(status_code=400, detail="No usable email addresses supplied.")
@@ -148,6 +209,7 @@ async def _start_verify_job(
     job_name: Optional[str],
     current_user: dict,
     source_job_id: str,
+    full_context: Optional[dict[str, Any]] = None,
 ):
     from . import routes as enrichment_routes  # lazy: avoid import cycle
 
@@ -176,6 +238,7 @@ async def _start_verify_job(
             allow_catch_all=allow_catch_all,
             recheck=recheck,
             source_job_id=source_job_id,
+            full_context=full_context,
         )
     )
     _VERIFY_TASKS.add(task)
@@ -218,12 +281,64 @@ def _summary_from_job_row(store: Any, job: dict) -> dict:
         "cache_hits", "unavailable", "validated", "sendable")} | {"done": payload.get("type") == "verify_done"}
 
 
+
+
+def _write_full_csv(job_id: str, ctx: dict[str, Any]) -> Path:
+    """Original rows + appended verification metadata -> <job_id>_full.csv.
+
+    Every original row is preserved in order (duplicates included); each
+    row gets the verification result for ITS normalized email. Rows with
+    empty/invalid emails are kept with classification 'invalid' (or
+    'unknown' when unparseable) so no uploaded row is ever lost. Existing
+    columns named classification/verifier/etc. are suffixed _orig."""
+    import csv as _csv
+    from .verify_flow import normalize_email, classify as _cls
+
+    # results by norm from the verification-only CSV the runner wrote
+    results: dict[str, dict[str, str]] = {}
+    legacy = _output_dir() / f"{job_id}.csv"
+    partial = _output_dir() / f"{job_id}_partial.csv"
+    src = legacy if legacy.exists() else partial
+    if src.exists():
+        with open(src, newline="", encoding="utf-8") as f:
+            for r in _csv.DictReader(f):
+                results[r.get("email_norm") or ""] = r
+
+    header = list(ctx["header"])
+    email_col = ctx["email_col"]
+    add_cols = ["email_norm", "classification", "verifier", "code", "message",
+                "verified_at", "cache_hit"]
+    for c in add_cols:
+        if c in header:
+            header[header.index(c)] = c + "_orig"
+    out_cols = header + add_cols
+    out_path = _output_dir() / f"{job_id}_full.csv"
+    with open(out_path, "w", newline="", encoding="utf-8") as f:
+        w = _csv.DictWriter(f, fieldnames=out_cols, restval="", extrasaction="ignore")
+        w.writeheader()
+        for row in ctx["rows"]:
+            norm = normalize_email(str(row.get(email_col) or ""))
+            res = results.get(norm) if norm else None
+            merged = dict(row)
+            merged["email_norm"] = norm
+            if res:
+                merged.update({k: res.get(k, "") for k in
+                               ("classification", "verifier", "code", "message",
+                                "verified_at", "cache_hit")})
+            else:
+                merged["classification"] = "unknown" if str(row.get(email_col) or "").strip() else "invalid"
+                merged["verifier"] = ""
+            w.writerow(merged)
+    return out_path
+
+
 async def _run_verify_job(
     job_id: str,
     pairs: list[tuple[str, str]],
     allow_catch_all: bool,
     recheck: bool,
     source_job_id: str,
+    full_context: Optional[dict[str, Any]] = None,
 ):
     """Mirror of the enrichment runner skeleton: running state, 30s
     heartbeat, incremental CSV, progress events, cancel -> partial."""
@@ -309,6 +424,11 @@ async def _run_verify_job(
             except Exception:
                 pass
 
+        if full_context:
+            try:
+                _write_full_csv(job_id, full_context)
+            except Exception as full_err:
+                logger.warning("verify job %s full-CSV write failed: %s", job_id, full_err)
         cancelled = _check_cancelled()
         fh.close()
         fh = None

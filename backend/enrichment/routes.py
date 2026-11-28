@@ -4939,11 +4939,15 @@ async def list_enrichment_jobs(
     date_to: Optional[str] = Query(None, description="Inclusive upper bound (YYYY-MM-DD) on created_at"),
     file_ready: bool = Query(False, description="Only return jobs whose result file is on disk (downloadable)"),
     source: Optional[str] = Query(None, description="Filter by origin: google_maps_chain | csv_upload | restart"),
+    mine: bool = Query(False, description="Only jobs created by the authenticated user (My Jobs view)"),
 ):
     """List enrichment jobs (paginated, optional status + search + date + file-ready + source filter)."""
     store = job_store.get_store()
-    # Team-shared model (2026-11-26): all members see all team jobs.
-    user_id = None
+    # Team-shared model (2026-11-26): all members see all team jobs by default;
+    # mine=true (AM feedback 2026-11-27) filters to the authenticated user's
+    # own jobs at the SQL level — same pagination/counts, identity always from
+    # the session, never client-supplied.
+    user_id = current_user["user_id"] if mine else None
 
     if file_ready:
         # output_exists is a per-job filesystem check (_job_output_exists), not a
@@ -5323,12 +5327,25 @@ async def _user_or_token_fallback(
 @router.get("/jobs/{job_id}/download")
 async def download_enrichment_result(
     job_id: str,
+    variant: str = Query("default", description="default = original output CSV; full = uploaded rows + appended verification (verify jobs)"),
     current_user: dict = Depends(_user_or_token_fallback),
 ):
     """Download the full CSV output of a completed enrichment job."""
     try:
         store = job_store.get_store()
         job_data = store.get_job(job_id)
+        # Verify jobs with an uploaded file also expose the original-rows
+        # CSV (AM feedback 2026-11-27): ?variant=full returns
+        # <id>_full.csv when it exists.
+        if variant == "full":
+            full_path = OUTPUT_DIR / f"{job_id}_full.csv"
+            if not full_path.exists():
+                raise HTTPException(status_code=404, detail="No full variant for this job.")
+            return FileResponse(
+                path=str(full_path),
+                media_type="text/csv",
+                filename=full_path.name,
+            )
     except sqlite3.OperationalError as e:
         logger.warning("enrichment download: db lock for job %s: %s", job_id, e)
         raise HTTPException(
@@ -8553,6 +8570,28 @@ async def get_search_options(_current_user: dict = Depends(auth.get_current_user
             "Real Estate", "Restaurants", "Retail", "Security and Investigations",
             "Sports", "Staffing and Recruiting", "Telecommunications",
             "Venture Capital and Private Equity",
+            # AM feedback 2026-11-27 (Gaius: no travel category; Akshat:
+            # Discolike-level granularity). Every value below live-probed
+            # 200 against Blitz's strict industry enum (2026-11-27; invalid
+            # candidates like "Travel Agencies"/"Airlines"/"Zoos and Aquaria"
+            # were removed after 422 probes).
+            "Leisure, Travel and Tourism", "Hospitality", "Hotels and Motels", "Restaurants",
+            "Events Services", "Recreational Facilities and Services",
+            "Museums and Institutions",
+            "Consumer Services", "Farming", "Fishery",
+            "Forestry and Logging", "Mining and Metals",
+            "Chemicals", "Plastics", "Rubber and Plastics",
+            "Paper and Forest Products", "Glass and Ceramics",
+            "Textiles", "Apparel and Fashion", "Luxury Goods and Jewelry",
+            "Furniture", "Home Furnishings", "Consumer Electronics",
+            "Consumer Goods", "Retail", "Wholesale",
+            "Import and Export", "Warehousing and Storage",
+            "Package and Freight Delivery", "Transportation Trucks and Rail",
+            "Maritime", "Aviation and Aerospace", "Renewable Energy",
+            "Utilities", "Environmental Services", "Facilities Services",
+            "Individual and Family Services", "Religious Institutions",
+            "Arts and Crafts", "Photography", "Design Services",
+            "Writing and Editing", "Publishing", "Printing",
         ],
         "employee_ranges": [
             "1-10", "11-50", "51-200", "201-500",

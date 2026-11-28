@@ -239,7 +239,7 @@ class TamRequest(BaseModel):
     """
     company: TamCompanyFilters = Field(default_factory=TamCompanyFilters)
     people: TamPeopleFilters = Field(default_factory=TamPeopleFilters)
-    max_companies: int = Field(1000, ge=1, le=10_000)
+    max_companies: int = Field(1000, ge=1, le=100_000)
     # Lookalike mode (2026-09-18): profile example companies and shape the
     # search around their shared traits. analyze_seeds=true returns the
     # profile WITHOUT creating a job (the UI chip panel); a run merges the
@@ -488,6 +488,8 @@ async def start_tam_flow(
         # total is the budget ceiling — the real count is unknown until the
         # cursor runs dry; processed tracks pages fetched.
         total=req.max_companies,
+        tam_sources=",".join(sources),
+        tam_budget_mode=req.budget_mode,
         filename=(f"lookalikes_{stamp}.csv" if req.seed_companies
                   else f"find_companies_{stamp}.csv"),
         domain_col="domain",

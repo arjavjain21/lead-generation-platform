@@ -553,6 +553,14 @@ def init_db() -> None:
     if "catch_all_retained" not in existing_columns:
         c.execute("ALTER TABLE jobs ADD COLUMN catch_all_retained INTEGER DEFAULT 0")
 
+    # AM-feedback 2026-11-27: TAM discovery sources + budget mode persisted so
+    # job cards report what ACTUALLY ran (the "Blitz company search" label was
+    # hardcoded and misrepresented multi-provider runs).
+    if "tam_sources" not in existing_columns:
+        c.execute("ALTER TABLE jobs ADD COLUMN tam_sources TEXT DEFAULT ''")
+    if "tam_budget_mode" not in existing_columns:
+        c.execute("ALTER TABLE jobs ADD COLUMN tam_budget_mode TEXT DEFAULT ''")
+
     c.commit()
 
 

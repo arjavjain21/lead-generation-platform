@@ -83,7 +83,7 @@ class JobStoreBase:
                            "selected_providers", "used_providers",
                            "linkedin_url_col", "phone_col", "company_name_col", "existing_email_col",
                            "normalize_domains", "dedupe_by_domain", "deduped_rows", "dedupe_skipped_domains",
-                           "source_type", "website_only"])
+                           "source_type", "website_only", "tam_sources", "tam_budget_mode"])
             values.extend([
                 kwargs.get("total", 0),
                 0,
@@ -108,6 +108,8 @@ class JobStoreBase:
                 kwargs.get("dedupe_skipped_domains", ""),
                 kwargs.get("source_type", ""),
                 1 if kwargs.get("website_only", False) else 0,
+                kwargs.get("tam_sources", ""),
+                kwargs.get("tam_budget_mode", ""),
             ])
 
         placeholders = ",".join(["?" for _ in columns])
