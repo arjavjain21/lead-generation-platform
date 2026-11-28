@@ -163,6 +163,9 @@ async def _getleads_company_pull(
             # Provider validation/API failure — NOT a zero-result search.
             return [], 0, {"error": str(page.get("error") or "getleads request failed")[:200]}
         contacts = page.get("contacts") or []
+        # Respect `needed` mid-page: one 100-contact page used to overshoot a
+        # small allocation (15 -> 53 rows, credits included).
+        contacts = contacts[: max(0, needed - len(rows))]
         credits_used += int(page.get("query_credits_used") or len(contacts))
         for contact in contacts:
             # 2026-11-28 live-shape fix: the search API returns company_*

@@ -988,6 +988,11 @@ async def run_tam_flow(
                         )
                         if fanout else remaining_needed
                     )
+                    if adaptive:
+                        # Round-1 fair share (2026-11-28): GL previously pulled
+                        # a full unclamped page (~50-100 contacts > its share),
+                        # starving LeadOcean of budget in 4-source runs.
+                        needed = min(needed, allocations.get("getleads", needed))
                     gl_rows, credits, gl_error = await _getleads_company_pull(
                         http,
                         getleads_filters=gl_filters,
