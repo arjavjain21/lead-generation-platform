@@ -315,7 +315,8 @@ def _getleads_filters(req: "TamRequest", profile: dict[str, Any]) -> dict[str, A
         filters["company_size"] = bands
     industries = req.company.industry_include or profile.get("industries") or []
     if industries:
-        filters["industries"] = list(industries)[:3]
+        from enrichment.tam_legs import translate_industries
+        filters["industries"] = translate_industries("getleads", list(industries))[:3]
     countries = req.company.hq_country_code or profile.get("countries") or []
     if countries:
         from enrichment.tam_legs import _gl_country_names

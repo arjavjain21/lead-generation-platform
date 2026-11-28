@@ -308,6 +308,30 @@ def _gl_country_names(codes: list[str]) -> tuple[list[str], list[str]]:
     return list(dict.fromkeys(converted)), unmapped
 
 
+# Cross-provider industry translation (2026-11-28 probes). A canonical value
+# some providers reject maps to their accepted equivalent; unknown values pass
+# through unchanged (each leg's own 422 fallback/enum guard still applies).
+INDUSTRY_TRANSLATIONS = {
+    "blitz": {},  # canonical = Blitz taxonomy
+    "getleads": {"Leisure, Travel and Tourism": "Hospitality"},  # live-400 otherwise
+    "quickenrich": {
+        "Leisure, Travel and Tourism": "Accommodation and Food Services",
+        "Luxury Goods and Jewelry": "Retail",
+        "Aviation and Aerospace": "Airlines and Aviation",
+    },
+    "leadocean": {
+        "Leisure, Travel and Tourism": "Leisure; Travel and Tourism",
+        "Aviation and Aerospace": "Airlines and Aviation",
+    },
+}
+
+
+def translate_industries(provider: str, industries: list[str]) -> list[str]:
+    """Map canonical industries to a provider's accepted enum values."""
+    table = INDUSTRY_TRANSLATIONS.get(provider, {})
+    return [table.get(i, i) for i in industries]
+
+
 QE_FINDER_MAX_ROWS = 2000
 QE_FINDER_MAX_PAGES = 20
 LO_SEARCH_MAX_ROWS = 1000
@@ -384,7 +408,7 @@ async def quickenrich_company_pull(
     # downstream (icp_status) instead of being passed off as exact matches.
     li_bands_requested = bool([b for b in (company_filters.get("employee_range") or []) if b])
     payload_common = {
-        "industry": fv["industry"] or None,
+        "industry": translate_industries("quickenrich", fv["industry"]) or None,
         "country_code": fv["country"] or None,
         "employee_count": None,
         "keywords": fv["keywords"] or None,
@@ -499,7 +523,7 @@ async def leadocean_company_pull(
     if needed <= 0:
         return [], 0
     fv = _tam_filter_values(company_filters)
-    industries = fv["industry"]
+    industries = translate_industries("leadocean", fv["industry"])
     # Only validated enum values pass through (invalid labels silently drop —
     # an empty industry list simply means "not filtered by industry").
     industries = [i for i in industries if leadocean_industries.is_valid_industry(i)]

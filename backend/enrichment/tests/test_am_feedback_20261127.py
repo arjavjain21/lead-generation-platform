@@ -182,7 +182,10 @@ class TestWizleadsSecondary(unittest.TestCase):
             finally:
                 c = getattr(shared_db._local, "conn", None)
                 if c: c.close()
+                shared_db._local.conn = None
                 shared_db.DB_PATH = orig
+                import enrichment.job_store as _js
+                _js._default_store = None  # drop the singleton bound to the temp conn
 
     def test_no_promotion_when_wizleads_confirms_catchall(self):
         async def fake_mt(client, email):
@@ -211,7 +214,10 @@ class TestWizleadsSecondary(unittest.TestCase):
             finally:
                 c = getattr(shared_db._local, "conn", None)
                 if c: c.close()
+                shared_db._local.conn = None
                 shared_db.DB_PATH = orig
+                import enrichment.job_store as _js
+                _js._default_store = None  # drop the singleton bound to the temp conn
 
     def test_disabled_by_default(self):
         from enrichment import wizleads_client as wl
