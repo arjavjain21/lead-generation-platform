@@ -423,15 +423,22 @@ _LOCATION_ALIASES: dict[str, str] = {
 
 
 def _cascade_location_country(cascade_config) -> str:
-    """First non-empty location riding any cascade tier ('' when absent)."""
+    """First non-empty location riding any cascade tier ('' when absent).
+
+    'WORLD' is Blitz's any-location SENTINEL (stamped by every
+    _titles_to_cascade tier), not a real filter — reading it as a country
+    made the 2026-11-25 cross-leg location filter drop every contact with
+    a known country (P0 found live 2026-11-28: travel E2E job f24c0bb1,
+    6/6 domains -> location_filtered_out, 0 emails). Ignore it here."""
     if not cascade_config:
         return ""
     try:
         tiers = json.loads(cascade_config) if isinstance(cascade_config, str) else cascade_config
         for tier in tiers or []:
             for loc in (tier.get("location") or []):
-                if loc and str(loc).strip():
-                    return str(loc).strip()
+                val = str(loc).strip()
+                if val and val.upper() != "WORLD":
+                    return val
     except Exception:
         pass
     return ""
