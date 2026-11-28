@@ -165,8 +165,26 @@ async def _getleads_company_pull(
         contacts = page.get("contacts") or []
         credits_used += int(page.get("query_credits_used") or len(contacts))
         for contact in contacts:
-            domain = (contact.get("org_domain") or "").strip().lower()
-            name = (contact.get("org_company_name") or "").strip().lower()
+            # 2026-11-28 live-shape fix: the search API returns company_*
+            # fields (company_name, company_domain — sometimes malformed
+            # "(https://host)" parenthesized values), while older fixtures
+            # used org_*. Read BOTH, normalize the mess.
+            def _gl_field(*names: str) -> str:
+                for n in names:
+                    v = str(contact.get(n) or "").strip()
+                    if v and v not in ("(https:", "(", ")"):
+                        return v
+                return ""
+            raw_domain = _gl_field("org_domain", "company_domain",
+                                    "current_employer_website")
+            domain = raw_domain.strip("()").strip().lower()
+            for prefix in ("https://", "http://"):
+                if domain.startswith(prefix):
+                    domain = domain[len(prefix):]
+            domain = domain.split("/")[0].lstrip("www.").strip(".")
+            if "." not in domain:
+                domain = ""
+            name = _gl_field("org_company_name", "company_name", "current_employer").lower()
             key = domain or (f"name:{name}" if name else "")
             if not key or key in seen or key == "name:":
                 continue  # empty-name/domain contacts are unkeyable — skip
@@ -174,11 +192,12 @@ async def _getleads_company_pull(
             ordered.append(key)
             contact_counts[key] = 1
             rows.append({
-                "name": contact.get("org_company_name"),
+                "name": contact.get("org_company_name") or contact.get("company_name") or contact.get("current_employer"),
                 "domain": domain or None,
                 "website": None,
                 "linkedin_url": None,
-                "industry": contact.get("org_industry_linkedin"),
+                "industry": (contact.get("org_industry_linkedin")
+                             or contact.get("company_industry")),
                 "type": None,
                 "size": normalize_band(contact.get("employee_count_range")),
                 "employees_on_linkedin": None,
