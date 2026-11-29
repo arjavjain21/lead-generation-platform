@@ -101,7 +101,17 @@ if os.path.abspath(os.path.dirname(__file__)) not in _sys.path:
     _sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 try:
     from enrichment import call_tracker as _call_tracker
+    _real_backfill_call_log_daily = _call_tracker.backfill_call_log_daily
     _call_tracker.backfill_call_log_daily = lambda: {"days": 0, "rows": 0}
+
+    @pytest.fixture
+    def real_call_log_backfill(monkeypatch: pytest.MonkeyPatch):
+        """Restore the REAL backfill for tests that assert on it directly
+        (tests/test_call_log_daily_rollup.py::TestBackfill). The process-wide
+        no-op above stays armed for every TestClient-lifespan test."""
+        monkeypatch.setattr(
+            _call_tracker, "backfill_call_log_daily", _real_backfill_call_log_daily
+        )
 except Exception:  # pragma: no cover — import failures shouldn't kill collection
     pass
 

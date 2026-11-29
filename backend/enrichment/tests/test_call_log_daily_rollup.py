@@ -89,6 +89,11 @@ class TestPurgeSparesRollups:
 
 
 class TestBackfill:
+    @pytest.fixture(autouse=True)
+    def _real_backfill(self, real_call_log_backfill):
+        """conftest no-ops backfill_call_log_daily for the whole pytest process
+        (2026-11-27 anti-freeze); these tests assert on the real function."""
+
     def test_backfill_matches_raw_counts_and_is_idempotent(self, temp_db):
         with sqlite3.connect(temp_db) as conn:
             conn.executemany(
