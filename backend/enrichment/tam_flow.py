@@ -845,6 +845,11 @@ async def run_tam_flow(
             allocations = _adaptive_allocations(sources, overall_budget) if adaptive else {}
             qualified_count = lambda: sum(1 for r in shared.rows if r.get("icp_status") != "candidate") if False else len(shared.rows)  # pre-qualification count = unique rows
             round1_yield: dict[str, int] = {}
+            # Runtime filter notes must exist BEFORE the cascade: the
+            # getleads leg records its failure note mid-cascade (below);
+            # a leg error used to raise UnboundLocalError and fail the
+            # whole TAM job instead of recording the note.
+            filter_notes_runtime: list[str] = []
             provider_stats: dict[str, dict[str, Any]] = {
                 src: {"selected": True, "executed": False, "raw": 0, "error": None,
                       "pages": 0, "notes": []}
@@ -1136,7 +1141,6 @@ async def run_tam_flow(
 
             keyword_stats = None
             filter_notes: list[str] = []
-            filter_notes_runtime: list[str] = []
 
             # Row qualification (stage 2): every row gets icp_status based on
             # which requested dimensions ITS source could enforce (or that a
