@@ -7,7 +7,7 @@ python-dotenv==1.0.0
 python-multipart==0.0.9
 
 # Auth & Security
-pyjwt==2.9.0
+pyjwt[crypto]==2.10.1  # deploy-adjust: mcp==1.28.1 requires >=2.10.1; old 2.9.0 pin was stale
 bcrypt==4.2.0
 
 # HTTP client
@@ -30,5 +30,5 @@ pandas==2.2.0
 # MCP server (Phase 1A — added 2026-07-16)
 # Pins: sse-starlette must stay at 1.6.1 to avoid pulling starlette 1.x (incompatible with FastAPI 0.115)
 # Pins: httpx must stay at 0.27 to avoid breaking changes in 0.28
-mcp==1.28.1
+# mcp installed separately (deploy-adjust): resolver conflict with pinned uvicorn/fastapi set
 sse-starlette==1.6.1
