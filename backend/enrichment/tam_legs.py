@@ -334,10 +334,8 @@ def translate_industries(provider: str, industries: list[str]) -> list[str]:
 
 QE_FINDER_MAX_ROWS = 25000
 QE_FINDER_MAX_PAGES = 250  # unlimited plan; 100 RPM lane still bounds pace
-QE_FINDER_MAX_PAGES = 20
 LO_SEARCH_MAX_ROWS = 25000
 LO_SEARCH_MAX_PAGES = 250  # 25M/mo shared window is the real budget
-LO_SEARCH_MAX_PAGES = 10
 
 
 def _env_int(name: str, default: int) -> int:
