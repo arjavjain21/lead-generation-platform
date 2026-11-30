@@ -483,16 +483,6 @@ async def start_tam_flow(
                     "sources_requested": sources,
                 },
             )
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "error": "providers_not_configured",
-                "message": "TAM job rejected before submission: discovery sources lack credentials.",
-                "missing": _missing_src,
-                "sources_requested": sources,
-                "action": "Configure these keys, or submit with sources that are configured.",
-            },
-        )
     # Company-type filters (Privately Held / Self-Employed …) are
     # Blitz-source-only: GetLeads' search dataset has no ownership-type
     # column (live-verified 2026-10-07). With 'both', the runner SKIPS the
