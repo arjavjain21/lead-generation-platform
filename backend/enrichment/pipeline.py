@@ -1920,7 +1920,19 @@ async def run_enrichment_route(
         if email_found:
             verif = result.get("verification") or {}
             final_email_status = "enriched"
-            final_email_verification_source = "mailtester" if validate_email and verif.get("dm_email_verified") in ("yes", "no") else "provider_self"
+            # Verification-source honesty (2026-11-30): claim "mailtester"
+            # ONLY when a definitive mailtester verdict exists (ok/mb/ko).
+            # Provider-self "yes" without an actual mailtester verdict must
+            # never be attributed to the validator, and an unavailable
+            # validator (RuntimeError -> code "unavailable") must never mark
+            # an email verified/no — it stays "unknown".
+            _mt_definitive = str(verif.get("mailtester_code") or "") in ("ok", "mb", "ko")
+            if validate_email and _mt_definitive:
+                final_email_verification_source = "mailtester"
+            elif verif.get("dm_email_verified") == "yes":
+                final_email_verification_source = "provider_self"
+            else:
+                final_email_verification_source = ""
             summary = _compact_attempts_summary(attempts_json)
             return {
                 "email": result["email"],
