@@ -5108,6 +5108,23 @@ async def start_enrichment_job(
     if not upload_path.exists():
         raise HTTPException(status_code=404, detail="Upload not found.")
 
+    # Submit-time readiness (2026-11-30): explicitly selected/forced providers
+    # without credentials are GUARANTEED to fail -> reject before queueing with
+    # an actionable payload. Default (unfiltered) jobs are not blocked; they
+    # run contacts_db and skip unkeyed tiers, but are flagged degraded.
+    from enrichment import providers as _providers_mod
+    _requested = [req.force_provider] if getattr(req, "force_provider", None) else []
+    _missing = _providers_mod.missing_credentials_for(_requested)
+    if _missing:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "providers_not_configured",
+                "message": "Job rejected before submission: credentials are missing for the selected providers.",
+                "missing": _missing,
+                "action": "Configure these keys or remove the providers from selected_providers.",
+            },
+        )
     df = pd.read_csv(str(upload_path), skipinitialspace=True)
     if req.domain_col not in df.columns:
         raise HTTPException(

@@ -862,7 +862,11 @@ async def start_job(
 
     api_key = os.getenv("SCRAPER_TECH_KEY", "")
     if not api_key:
-        raise HTTPException(status_code=500, detail="SCRAPER_TECH_KEY is not configured on the server.")
+        raise HTTPException(status_code=400, detail={
+            "error": "provider_not_configured",
+            "message": "SCRAPER_TECH_KEY is not configured on the server.",
+            "action": "Ask the administrator to add SCRAPER_TECH_KEY to the backend environment.",
+        })
 
     filtered_centers, errors = centers_module.get_centers_for_job(
         mode=req.mode,

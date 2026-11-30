@@ -132,3 +132,30 @@ def get_enabled_providers() -> list[str]:
         List of provider names that are currently enabled.
     """
     return [name for name, enabled in ENABLED_PROVIDERS.items() if enabled]
+
+# --- 2026-11-30: submit-time readiness (prevent guaranteed-fail jobs) ---
+PROVIDER_REQUIRED_ENV = {
+    "blitz": "BLITZ_API_KEY",
+    "quickenrich": "QUICKENRICH_API_KEY",
+    "getleads": "GETLEADS_API_KEY",
+    "leadocean": "LEADOCEAN_API_KEY",
+    "smartprospect": "SMARTPROSPECT_API_KEY",
+    "moltsets": "MOLTSETS_API_KEY",
+    "wizleads": "WIZLEADS_API_KEY",
+    "better_enrich": "BETTER_ENRICH_API_KEY",
+    "prospeo": "PROSPEO_API_KEY",
+    "scraper_tech": "SCRAPER_TECH_KEY",
+    "webscraper": "WEBSCRAPER_API_KEY",
+}
+
+
+def missing_credentials_for(providers) -> dict:
+    """Return {provider: env_var} for explicitly requested providers whose
+    credentials are absent from the effective environment. contacts_db,
+    email_finder and seg are internal/free and never listed."""
+    out = {}
+    for p in providers or []:
+        var = PROVIDER_REQUIRED_ENV.get(str(p).lower())
+        if var and not (os.environ.get(var) or "").strip():
+            out[str(p).lower()] = var
+    return out
