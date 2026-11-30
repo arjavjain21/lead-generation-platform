@@ -248,6 +248,11 @@ class TamRequest(BaseModel):
     analyze_seeds: bool = False
     # Search source(s): blitz (default), getleads, or both.
     sources: Optional[list[str]] = None
+    # Explicit acceptance of degraded (partial-source) TAM runs: when some
+    # requested sources lack credentials, the submission is refused unless the
+    # caller passes accept_degraded=true (incident requirement: never silently
+    # run fewer providers than requested).
+    accept_degraded: bool = False
     # All-source release (2026-11-26): "sequential" (default, legacy) fills
     # providers in order under one shared budget; "adaptive" gives every
     # eligible provider a guaranteed initial allocation, then redistributes
@@ -452,7 +457,32 @@ async def start_tam_flow(
     # Reject only when EVERY requested source lacks a credential (guaranteed
     # zero results). Partial coverage proceeds as degraded-but-functional; the
     # flow already labels zero-contribution legs per source.
-    if _missing_src and set(_missing_src) == set(sources) and os.environ.get("LISTBUILDING_SKIP_READINESS_GUARDS") != "1":
+    _available = [s for s in sources if s not in _missing_src]
+    if _missing_src and os.environ.get("LISTBUILDING_SKIP_READINESS_GUARDS") != "1":
+        if not _available:
+            # Every requested source lacks a credential: guaranteed zero results.
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "providers_not_configured",
+                    "message": "TAM job rejected: no requested discovery source has credentials.",
+                    "missing": _missing_src,
+                    "sources_requested": sources,
+                    "action": "Configure these keys, or submit with sources that are configured.",
+                },
+            )
+        if not req.accept_degraded:
+            # Partial coverage is possible but degraded: require explicit consent.
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "degraded_sources_requires_acceptance",
+                    "message": "Some requested discovery sources lack credentials. Re-submit with accept_degraded=true to run a partial-source TAM, or configure the missing keys.",
+                    "missing": _missing_src,
+                    "available_sources": _available,
+                    "sources_requested": sources,
+                },
+            )
         raise HTTPException(
             status_code=409,
             detail={
