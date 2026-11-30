@@ -103,6 +103,10 @@ try:
     from enrichment import call_tracker as _call_tracker
     _real_backfill_call_log_daily = _call_tracker.backfill_call_log_daily
     _call_tracker.backfill_call_log_daily = lambda: {"days": 0, "rows": 0}
+    # Submit-time readiness guards check LIVE credentials; tests run with
+    # mocked clients and no real keys -> disable the guards for the whole
+    # pytest process (mirrors the anti-freeze no-op above).
+    os.environ["LISTBUILDING_SKIP_READINESS_GUARDS"] = "1"
 
     @pytest.fixture
     def real_call_log_backfill(monkeypatch: pytest.MonkeyPatch):

@@ -5115,7 +5115,7 @@ async def start_enrichment_job(
     from enrichment import providers as _providers_mod
     _requested = [req.force_provider] if getattr(req, "force_provider", None) else []
     _missing = _providers_mod.missing_credentials_for(_requested)
-    if _missing:
+    if _missing and os.environ.get("LISTBUILDING_SKIP_READINESS_GUARDS") != "1":
         raise HTTPException(
             status_code=409,
             detail={

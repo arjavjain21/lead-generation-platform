@@ -442,6 +442,27 @@ async def start_tam_flow(
 
     _KNOWN_SOURCES = ("blitz", "getleads", "quickenrich", "leadocean")
     sources = [s for s in (req.sources or ["blitz"]) if s in _KNOWN_SOURCES] or ["blitz"]
+    # Submit-time readiness (2026-11-30 P0): TAM sources without credentials are
+    # guaranteed zero-contribution -> reject with an actionable payload instead
+    # of accepting a doomed job (incident: 4-source adaptive TAM failed loudly
+    # at call time on the missing Blitz key).
+    import os
+    from enrichment import providers as _providers_mod
+    _missing_src = _providers_mod.missing_credentials_for(sources)
+    # Reject only when EVERY requested source lacks a credential (guaranteed
+    # zero results). Partial coverage proceeds as degraded-but-functional; the
+    # flow already labels zero-contribution legs per source.
+    if _missing_src and set(_missing_src) == set(sources) and os.environ.get("LISTBUILDING_SKIP_READINESS_GUARDS") != "1":
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "providers_not_configured",
+                "message": "TAM job rejected before submission: discovery sources lack credentials.",
+                "missing": _missing_src,
+                "sources_requested": sources,
+                "action": "Configure these keys, or submit with sources that are configured.",
+            },
+        )
     # Company-type filters (Privately Held / Self-Employed …) are
     # Blitz-source-only: GetLeads' search dataset has no ownership-type
     # column (live-verified 2026-10-07). With 'both', the runner SKIPS the
