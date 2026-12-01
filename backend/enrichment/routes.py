@@ -5125,7 +5125,20 @@ async def start_enrichment_job(
                 "action": "Configure these keys or remove the providers from selected_providers.",
             },
         )
-    df = pd.read_csv(str(upload_path), skipinitialspace=True)
+    try:
+        df = pd.read_csv(str(upload_path), skipinitialspace=True)
+    except pd.errors.ParserError as pe:
+        # 2026-12-01: malformed CSVs (unescaped quotes) crashed endpoints with
+        # unhandled 500s ("EOF inside string starting at row N") — return a
+        # clean, actionable 400 instead.
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "malformed_csv",
+                "message": f"Your CSV could not be parsed: {pe}",
+                "action": "Check for unescaped quotation marks in the reported row; re-save the file as clean CSV and re-upload.",
+            },
+        )
     if req.domain_col not in df.columns:
         raise HTTPException(
             status_code=400, detail=f"Column '{req.domain_col}' not found in CSV."
@@ -7154,7 +7167,20 @@ async def enrich_by_domains(
     if not upload_path.exists():
         raise HTTPException(status_code=404, detail="Upload not found.")
 
-    df = pd.read_csv(str(upload_path), skipinitialspace=True)
+    try:
+        df = pd.read_csv(str(upload_path), skipinitialspace=True)
+    except pd.errors.ParserError as pe:
+        # 2026-12-01: malformed CSVs (unescaped quotes) crashed endpoints with
+        # unhandled 500s ("EOF inside string starting at row N") — return a
+        # clean, actionable 400 instead.
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "malformed_csv",
+                "message": f"Your CSV could not be parsed: {pe}",
+                "action": "Check for unescaped quotation marks in the reported row; re-save the file as clean CSV and re-upload.",
+            },
+        )
     if req.domain_col not in df.columns:
         raise HTTPException(
             status_code=400, detail=f"Column '{req.domain_col}' not found in CSV."
@@ -7365,7 +7391,20 @@ async def domain_enrich_with_providers(
     if not upload_path.exists():
         raise HTTPException(status_code=404, detail="Upload not found.")
 
-    df = pd.read_csv(str(upload_path), skipinitialspace=True)
+    try:
+        df = pd.read_csv(str(upload_path), skipinitialspace=True)
+    except pd.errors.ParserError as pe:
+        # 2026-12-01: malformed CSVs (unescaped quotes) crashed endpoints with
+        # unhandled 500s ("EOF inside string starting at row N") — return a
+        # clean, actionable 400 instead.
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "malformed_csv",
+                "message": f"Your CSV could not be parsed: {pe}",
+                "action": "Check for unescaped quotation marks in the reported row; re-save the file as clean CSV and re-upload.",
+            },
+        )
     # PR-2.1 (2026-11-11): at least ONE company identifier column must be
     # supplied AND exist. domain remains first-class; company-LinkedIn-only
     # and name-only lists are accepted (name-only rows resolve to domains
@@ -8026,7 +8065,20 @@ async def enrich_by_linkedin(
     if not upload_path.exists():
         raise HTTPException(status_code=404, detail="Upload not found.")
 
-    df = pd.read_csv(str(upload_path), skipinitialspace=True)
+    try:
+        df = pd.read_csv(str(upload_path), skipinitialspace=True)
+    except pd.errors.ParserError as pe:
+        # 2026-12-01: malformed CSVs (unescaped quotes) crashed endpoints with
+        # unhandled 500s ("EOF inside string starting at row N") — return a
+        # clean, actionable 400 instead.
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "malformed_csv",
+                "message": f"Your CSV could not be parsed: {pe}",
+                "action": "Check for unescaped quotation marks in the reported row; re-save the file as clean CSV and re-upload.",
+            },
+        )
     if req.linkedin_col not in df.columns:
         raise HTTPException(
             status_code=400, detail=f"Column '{req.linkedin_col}' not found in CSV."
@@ -8283,7 +8335,20 @@ async def enrich_by_linkedin_v2(
         raise HTTPException(status_code=404, detail="Upload not found.")
 
     # Step 3: Read CSV and validate columns
-    df = pd.read_csv(str(upload_path), skipinitialspace=True)
+    try:
+        df = pd.read_csv(str(upload_path), skipinitialspace=True)
+    except pd.errors.ParserError as pe:
+        # 2026-12-01: malformed CSVs (unescaped quotes) crashed endpoints with
+        # unhandled 500s ("EOF inside string starting at row N") — return a
+        # clean, actionable 400 instead.
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "error": "malformed_csv",
+                "message": f"Your CSV could not be parsed: {pe}",
+                "action": "Check for unescaped quotation marks in the reported row; re-save the file as clean CSV and re-upload.",
+            },
+        )
 
     if req.personal_linkedin_col and req.personal_linkedin_col not in df.columns:
         raise HTTPException(
