@@ -1089,6 +1089,11 @@ async def run_tam_flow(
                 _needs = {
                     "quickenrich": allocations.get("quickenrich", 0),
                     "leadocean": allocations.get("leadocean", 0),
+                    # 2026-12-01 TAM coverage fix: GetLeads produced rows in
+                    # round 1 but is excluded from round-2 redistribution —
+                    # add it so unused budget flows back when it has capacity
+                    # (bounded by the remaining GETLEADS credit budget).
+                    "getleads": allocations.get("getleads", 0),
                 }
                 if shared.cursor:
                     # Blitz stopped mid-cursor under its round-1 clamp —
@@ -1128,6 +1133,36 @@ async def run_tam_flow(
                         del shared.rows[_pre_blitz2:]
                         _merge_newcomers(shared, r2, writer if not ranked else None)
                         p2 = 0
+                    elif src == "getleads":
+                        # 2026-12-01: round-2 GetLeads top-up. The search API
+                        # returns max ~100 contacts per query regardless of
+                        # inventory; splitting by individual size band gets
+                        # independent result sets (live-verified). Bounded by
+                        # the remaining credit budget.
+                        from enrichment.lookalike import to_getleads_band
+                        _gl_bands = [b for b in (
+                            to_getleads_band(r) for r in (company_filters.get("employee_range") or [])
+                        ) if b]
+                        if not _gl_bands:
+                            _gl_bands = ["11 to 50", "51 to 200", "201 to 500"]
+                        r2 = []
+                        p2 = 0
+                        for _band in _gl_bands:
+                            if len(r2) >= extra or getleads_credits_used >= GETLEADS_LOOKALIKE_MAX_CREDITS:
+                                break
+                            _band_filters = dict(params.get("getleads_filters") or {})
+                            _band_filters["company_size"] = [_band]
+                            _br, _bc, _berr = await tam_legs._getleads_company_pull(
+                                http,
+                                getleads_filters=_band_filters,
+                                needed=extra - len(r2),
+                                existing_domains=_gl_seen_keys(shared.rows),
+                                exclude_domains=exclude_domains,
+                                credits_cap=GETLEADS_LOOKALIKE_MAX_CREDITS - getleads_credits_used,
+                            )
+                            getleads_credits_used += _bc
+                            r2.extend(_br)
+                            p2 += 1
                     else:
                         r2, p2 = await tam_legs.leadocean_company_pull(
                             http, company_filters, needed=extra,

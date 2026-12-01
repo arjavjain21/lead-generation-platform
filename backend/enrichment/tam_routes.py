@@ -277,10 +277,19 @@ def _tam_display_summary(req: "TamRequest") -> str:
     parts: list[str] = []
     titles = (req.people.job_title_include or [])[:2]
     parts.append("/".join(titles) if titles else "any role")
-    industry = (req.company.industry_include or [])[:1]
-    parts.append(industry[0] if industry else "any industry")
-    size = (req.company.employee_range or [])[:1]
-    parts.append(size[0] + " emp" if size else "any size")
+    industry = (req.company.industry_include or [])
+    if len(industry) > 1:
+        parts.append(f"{len(industry)} industries")
+    else:
+        parts.append(industry[0] if industry else "any industry")
+    size = (req.company.employee_range or [])
+    if len(size) > 1:
+        # Show the full span (e.g. "11–500 emp" for 11-50,51-200,201-500)
+        _lo = size[0].split("-")[0].strip()
+        _hi = size[-1].split("-")[-1].strip()
+        parts.append(f"{_lo}–{_hi} emp" if _lo and _hi else f"{len(size)} size bands")
+    else:
+        parts.append(size[0] + " emp" if size else "any size")
     country = (req.company.hq_country_code or [])[:1]
     parts.append(country[0] if country else "all countries")
     kw = (req.company.keywords_include or [])
