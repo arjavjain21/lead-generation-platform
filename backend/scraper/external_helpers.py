@@ -565,14 +565,19 @@ def _require_owner(job: dict[str, Any], user: dict[str, Any]) -> None:
 
 
 def impl_estimate(user: dict[str, Any], req: ExternalScrapeRequest) -> dict[str, Any]:
-    """Dry-run: centers/task count + quota status + read-only cache preview."""
+    """Dry-run: centers/task count + quota status + read-only cache preview.
+
+    PR2 semantics: quota is a consumption limit, not a size cap — estimates
+    are never rejected on size. ``can_proceed`` is False only when the user
+    has zero allowance left today; multi-day extractions report
+    ``estimated_quota_days`` and run pause-and-continue.
+    """
     est = compute_estimate(req)
     entry = peek_cache(req.query, request_regions(req), DEFAULT_ZOOMS, req.expected_types)
-    allowed, limit_message = db.check_daily_request_limit(
-        user_id=user["user_id"],
-        is_admin=bool(user.get("is_admin", False)),
-        estimated_requests=est["task_count"],
-    )
+    is_admin = bool(user.get("is_admin", False))
+    available = db.get_user_available_quota(user["user_id"], is_admin)
+    fits_today = bool(is_admin or est["task_count"] <= available)
+    can_proceed = bool(is_admin or available > 0)
     return {
         "query": req.query.strip(),
         "country": req.country,
@@ -583,8 +588,16 @@ def impl_estimate(user: dict[str, Any], req: ExternalScrapeRequest) -> dict[str,
         "warnings": est["errors"],
         "cache": cache_metadata(entry) if entry else {"cached": False},
         "quota": quota_snapshot(user),
-        "can_proceed": bool(allowed),
-        "quota_message": None if allowed else limit_message,
+        "can_proceed": can_proceed,
+        "quota_message": None if can_proceed else (
+            "Daily API quota is exhausted for today — the job would queue "
+            "until the reset. Retry after the reset or ask an admin."
+        ),
+        "multi_day_supported": True,
+        "fits_today": fits_today,
+        "estimated_quota_days": 1 if fits_today else max(
+            1, -(-est["task_count"] // max(available, 1))
+        ),
     }
 
 
@@ -680,16 +693,18 @@ def impl_create_job(
     check_task_cap(est["task_count"], bool(user.get("is_admin", False)))
 
     is_admin = bool(user.get("is_admin", False))
-    allowed, limit_message = db.check_daily_request_limit(
-        user_id=user["user_id"],
-        is_admin=is_admin,
-        estimated_requests=est["task_count"],
-    )
-    if not allowed:
+    # PR2: quota is a consumption limit, not a size cap — never reject on
+    # size. Reject only when NOTHING can run today (zero allowance): external
+    # callers expect immediate feedback rather than a silent queue-until-reset.
+    available = db.get_user_available_quota(user["user_id"], is_admin)
+    if not is_admin and available <= 0:
         quota = db.get_api_quota_status(user_id=user["user_id"], is_admin=is_admin)
         raise ExternalError(
             "quota_exceeded",
-            limit_message,
+            "Daily API quota is exhausted for today. Try again after the "
+            "reset or ask an admin to raise the daily quota. (Larger "
+            "extractions are supported via multi-day pause-and-continue "
+            "once at least some allowance is available.)",
             429,
             resets_at=quota.get("resets_at"),
         )

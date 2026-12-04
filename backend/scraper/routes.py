@@ -32,7 +32,9 @@ from shared import auth, db
 from . import centers as centers_module
 from . import crawler as crawler_module
 from . import job_store
+from . import quota_gate as quota_gate_module
 from . import sync_contacts
+from .quota_gate import QuotaGate
 
 logger = logging.getLogger(__name__)
 
@@ -502,28 +504,23 @@ async def estimate_tasks(req: StartJobRequest, current_user: dict = Depends(auth
     is_admin = current_user.get("is_admin", False)
     quota_status = db.get_user_quota_overview(current_user["user_id"], is_admin)
 
-    # Check if user has enough quota
+    # PR2: no size-based rejection — the message (if any) is informational.
     can_proceed = True
     quota_message = ""
-    if not is_admin:
-        allowed, limit_message = db.check_daily_request_limit(
-            user_id=current_user["user_id"],
-            is_admin=False,
-            estimated_requests=task_count,
-        )
-        can_proceed = allowed
-        quota_message = limit_message if not allowed else ""
 
+    available = quota_status.get("remaining") or 0
+    fits = bool(quota_status.get("is_admin") or task_count <= available)
     return {
         "center_count": len(filtered_centers),
         "task_count": task_count,
         "errors": errors,
         "quota": quota_status,
-        "can_proceed": can_proceed,
-        "quota_message": quota_message,
+        "can_proceed": True,  # PR2: never rejected on size — pauses + continues
+        "quota_message": "",
         "needed": task_count,
-        "fits_today": can_proceed,
-        "multi_day_supported": False,
+        "fits_today": fits,
+        "multi_day_supported": True,
+        "estimated_quota_days": 1 if fits else max(1, -(-task_count // max(available, 1))),
     }
 
 
@@ -812,6 +809,8 @@ _SCRAPER_LIST_FIELDS = (
     "is_resumable",
     "group_name",
     "source_type",
+    "quota_paused",
+    "user_id",
 )
 
 
@@ -852,14 +851,17 @@ async def estimate_scraper_job(
     # alert. Admins get is_admin (exempt). multi_day_supported is false until
     # PR2/PR3 land (pause-and-continue); the UI copy keys off it.
     quota = db.get_user_quota_overview(current_user["user_id"], is_admin=bool(current_user.get("is_admin")))
+    available = quota.get("remaining") or 0
+    fits = bool(quota.get("is_admin") or total_tasks <= available)
     return {
         "center_count": len(filtered_centers),
         "total_tasks": total_tasks,
         "warnings": errors or [],
         "quota": quota,
         "needed": total_tasks,
-        "fits_today": bool(quota.get("is_admin") or total_tasks <= (quota.get("remaining") or 0)),
-        "multi_day_supported": False,
+        "fits_today": fits,
+        "multi_day_supported": True,
+        "estimated_quota_days": 1 if fits else max(1, -(-total_tasks // max(available, 1))),
     }
 
 
@@ -901,15 +903,22 @@ async def start_job(
     total_tasks = centers_module.estimate_task_count(filtered_centers)
     logger.info("Job creation debug: total_tasks=%d (expected 88638 for US comprehensive)", total_tasks)
 
-    # Check daily API request limit for non-admin users
+    # Quota admission (PR2 semantics): the daily quota is an API-consumption
+    # limit, NOT a maximum extraction size. Jobs larger than a day's allowance
+    # are admitted — they pause at the limit and continue after each reset
+    # (checkpoint-resume, no duplicate calls). We never reject on size; we only
+    # annotate when the job will span multiple quota days.
     is_admin = current_user.get("is_admin", False)
-    allowed, limit_message = db.check_daily_request_limit(
-        user_id=current_user["user_id"],
-        is_admin=is_admin,
-        estimated_requests=total_tasks,
-    )
-    if not allowed:
-        raise HTTPException(status_code=429, detail=limit_message)
+    quota_note: dict[str, Any] = {}
+    if not is_admin:
+        available = db.get_user_available_quota(current_user["user_id"], is_admin=False)
+        quota_note = {"available_today": available}
+        if total_tasks > available:
+            quota_note["multi_day"] = True
+            quota_note["estimated_quota_days"] = max(
+                1, -(-total_tasks // max(available, 1))
+            )
+            quota_note["quota_resets_at"] = db.quota_resets_at().isoformat()
 
     job_id = str(uuid.uuid4())
 
@@ -941,13 +950,22 @@ async def start_job(
     # 'running' when a platform-wide concurrency slot frees up. Response
     # returns immediately with status 'queued'. No runner, event, or memory
     # is held while waiting (2026-08-24 freeze fix).
+    message = "Job queued. It will start automatically when a slot frees up."
+    if quota_note.get("multi_day"):
+        message = (
+            "Job queued. It needs more API requests than remain today "
+            f"(~{quota_note['estimated_quota_days']} quota days) — it will run "
+            "until the daily limit, pause, and continue automatically after "
+            "each reset."
+        )
     return {
         "job_id": job_id,
         "total_tasks": total_tasks,
         "center_count": len(filtered_centers),
         "warnings": errors,
         "status": "queued",
-        "message": "Job queued. It will start automatically when a slot frees up.",
+        "message": message,
+        **quota_note,
     }
 
 
@@ -1800,15 +1818,28 @@ async def restart_scraper_job(
 
     total_tasks = centers_module.estimate_task_count(filtered_centers)
 
-    # Check daily API request limit for non-admin users
+    # Quota admission for restarts (PR2): charge only the REMAINING work —
+    # checkpoints already done are skipped by the resume machinery and must
+    # not demand headroom (the old full-total check double-changed restarts
+    # of nearly-finished jobs). Like fresh jobs, restarts are never rejected
+    # on size: a restart larger than today's allowance pauses and continues.
     is_admin = current_user.get("is_admin", False)
-    allowed, limit_message = db.check_daily_request_limit(
-        user_id=current_user["user_id"],
-        is_admin=is_admin,
-        estimated_requests=total_tasks,
+    remaining_estimate = max(
+        0, total_tasks - int(job.get("checkpoint_count") or 0)
     )
-    if not allowed:
-        raise HTTPException(status_code=429, detail=limit_message)
+    quota_note: dict[str, Any] = {}
+    if not is_admin:
+        available = db.get_user_available_quota(current_user["user_id"], is_admin=False)
+        quota_note = {
+            "remaining_estimate": remaining_estimate,
+            "available_today": available,
+        }
+        if remaining_estimate > available:
+            quota_note["multi_day"] = True
+            quota_note["estimated_quota_days"] = max(
+                1, -(-remaining_estimate // max(available, 1))
+            )
+            quota_note["quota_resets_at"] = db.quota_resets_at().isoformat()
 
     # Create new job
     new_job_id = str(uuid.uuid4())
@@ -1843,12 +1874,21 @@ async def restart_scraper_job(
     # The dispatcher claims it when a platform-wide slot frees up; the
     # claimed-job runner re-derives centers from the regions blob.
     logger.info("Scraper job %s restarted by user %s, new job: %s (queued)", job_id, current_user.get("user_id"), new_job_id)
+    message = "Restart queued. It will start automatically when a slot frees up."
+    if quota_note.get("multi_day"):
+        message = (
+            "Restart queued — remaining work exceeds today's allowance "
+            f"(~{quota_note['estimated_quota_days']} quota days); it pauses at "
+            "the daily limit and continues after each reset."
+        )
     return {
         "job_id": new_job_id,
         "total": total_tasks,
+        "remaining_estimate": remaining_estimate,
         "restarted_from": job_id,
         "status": "queued",
-        "message": "Restart queued. It will start automatically when a slot frees up.",
+        "message": message,
+        **quota_note,
     }
 
 
@@ -2033,6 +2073,73 @@ async def _launch_claimed_job(job_id: str) -> None:
             pass
 
 
+async def _finalize_quota_pause(
+    job_id: str,
+    output_path: Path,
+    quota_gate: "QuotaGate | None",
+) -> None:
+    """Finalize a run that hit the daily allowance (PR2 pause-and-continue).
+
+    - refunds the unused tail of the last claimed window (clean, not uncertain)
+    - marks the job ``stopped`` + ``quota_paused=1`` with an actionable message
+      (status literals unchanged; the flag distinguishes quota pauses from
+      manual stops everywhere — UI, restart gate, PR3 auto-continuation)
+    - keeps checkpoints + partial CSV durable (already on disk; nothing lost)
+    - stores the partial result in the 90-day cache, like cancellations
+    """
+    if quota_gate is not None:
+        try:
+            await quota_gate.release()
+        except Exception as rel_err:
+            logger.warning("Quota pause %s: window release failed: %s", job_id[:8], rel_err)
+
+    reset_label = db.quota_resets_at().strftime("%I:%M %p").lstrip("0")
+    message = (
+        "Paused — daily API quota exhausted for today. All results so far are "
+        f"saved and downloadable; the remaining tasks continue after the quota "
+        f"reset at {reset_label} IST. Resume manually anytime after the reset."
+    )
+    try:
+        conn = db.get_db()
+        conn.execute(
+            "UPDATE jobs SET status='stopped', quota_paused=1, error=?, updated_at=? "
+            "WHERE job_id=? AND status='running'",
+            (message, datetime.now(timezone.utc).isoformat(), job_id),
+        )
+        conn.commit()
+        logger.info("Scraper job %s quota-paused (stopped + quota_paused=1)", job_id[:8])
+    except Exception as e:
+        logger.exception("Failed to finalize quota pause for %s", job_id[:8])
+        job_store.get_store().set_failed(job_id, message)
+        return
+
+    # Partial-cache the results (mirrors the cancellation path) so re-runs of
+    # the same scope can reuse whatever was gathered today.
+    try:
+        if output_path.exists() and output_path.stat().st_size > 0:
+            from . import cache as cache_module
+            cache_job_store = job_store.get_store()
+            job = cache_job_store.get_job(job_id)
+            total_tasks = job.get("total_tasks", 0) if job else 0
+            done_tasks = job.get("done_tasks", 0) if job else 0
+            percentage = (done_tasks / total_tasks * 100) if total_tasks > 0 else 0
+            regions_dict = job.get("regions", {}) if job else {}
+            cache_module.store_cache(
+                job_id=job_id,
+                user_id=(job or {}).get("user_id", ""),
+                query=(job or {}).get("query", ""),
+                regions=_regions_for_cache(regions_dict),
+                zooms=[10, 11, 12],
+                expected_types=None,
+                result_file_path=output_path,
+                total_results=(job or {}).get("result_count", 0),
+                is_partial=True,
+                percentage_complete=percentage,
+            )
+    except Exception as cache_err:
+        logger.warning("Quota pause %s: partial cache write failed: %s", job_id[:8], cache_err)
+
+
 async def _run_job(
     job_id: str,
     user_id: str,
@@ -2047,6 +2154,9 @@ async def _run_job(
     store = job_store.get_store()
     store.set_running(job_id)
     seq = [0]
+    # Pre-dispatch capacity gate (PR2): non-admin runs acquire quota units
+    # BEFORE each scraper.tech request. Admins stay exempt (no gate, no ledger).
+    quota_gate = None if is_admin else QuotaGate(user_id, job_id)
     # Initialize result_count up-front so the cancelled-job partial-cache path
     # (which runs in the `except RuntimeError` branch below) can safely reference
     # it even when run_crawl raised before returning. Without this, a cancelled
@@ -2095,9 +2205,13 @@ async def _run_job(
                     # crash, attributed per job. Admins are exempt (None).
                     quota_user_id=None if is_admin else user_id,
                     task_failed=bool(event.get("task_failed")),
+                    api_attempts=int(event.get("api_attempts") or 1),
+                    windowed=quota_gate is not None,
                 )
             except Exception as e:
                 logger.warning(f"Failed to write checkpoint for {job_id[:8]}: {e}")
+        if quota_gate is not None and event.get("task_done"):
+            quota_gate.settle_snapshot(int(event.get("api_attempts") or 1))
 
         seq[0] += 1
         sig = _job_signals.get(job_id)
@@ -2120,7 +2234,12 @@ async def _run_job(
             expected_types=expected_types or [],
             cancelled_jobs=cancelled_jobs,  # Pass for backward compatibility
             check_cancelled=check_cancelled_db,  # Database check (cross-worker)
+            quota_gate=quota_gate,
         )
+
+        # Clean finish: hand the unused tail of the last claimed window back.
+        if quota_gate is not None:
+            await quota_gate.release()
 
         store.set_done(job_id, str(output_path))
         logger.info("Scraper job %s done — %d unique results", job_id[:8], result_count)
@@ -2161,6 +2280,13 @@ async def _run_job(
             logger.info(f"Job {job_id[:8]} results cached ({result_count} results)")
         except Exception as e:
             logger.warning(f"Failed to cache job {job_id[:8]}: {e}")
+
+    except crawler_module.QuotaPausedError:
+        # Daily allowance exhausted mid-run (PR2). Finalize as a quota pause:
+        # status 'stopped' + quota_paused=1 — distinct from manual stop/cancel/
+        # fail/abandon — with checkpoints and partial CSV durable for the
+        # post-reset continuation (auto from PR3, manual Resume button before).
+        await _finalize_quota_pause(job_id, output_path, quota_gate)
 
     except RuntimeError as e:
         # Handle job cancellation
@@ -2254,6 +2380,8 @@ async def _run_job_with_tasks(
     store = job_store.get_store()
     store.set_running(job_id)
     seq = [0]
+    # Pre-dispatch capacity gate (PR2) — same semantics as fresh jobs.
+    quota_gate = None if is_admin else QuotaGate(user_id, job_id)
 
     # Start heartbeat task (updates last_heartbeat every 30s). See _run_job for
     # the rationale — prevents sibling-worker boots from reaping this live job.
@@ -2289,7 +2417,12 @@ async def _run_job_with_tasks(
                 # (2026-12-04). Admins are exempt (None).
                 quota_user_id=None if is_admin else user_id,
                 task_failed=bool(event.get("task_failed")),
+                api_attempts=int(event.get("api_attempts") or 1),
+                windowed=quota_gate is not None,
             )
+
+        if quota_gate is not None and event.get("task_done"):
+            quota_gate.settle_snapshot(int(event.get("api_attempts") or 1))
 
         seq[0] += 1
         sig = _job_signals.get(job_id)
@@ -2358,11 +2491,17 @@ async def _run_job_with_tasks(
                     cancelled_jobs=cancelled_jobs,
                     zooms=list(bucket_zooms),
                     check_cancelled=store.is_job_cancelled,
+                    quota_gate=quota_gate,
                 ),
             )
+            # Quota exhaustion raises QuotaPausedError from run_crawl itself —
+            # remaining buckets belong to the next quota day.
 
         # Persist final result_count before marking done
         store.update_result_count(job_id, result_count)
+
+        if quota_gate is not None:
+            await quota_gate.release()
         store.set_done(job_id, str(output_path))
         logger.info("Resumed job %s done — %d results", job_id[:8], result_count)
 
@@ -2401,6 +2540,11 @@ async def _run_job_with_tasks(
             logger.info(f"Resumed job {job_id[:8]} results cached ({result_count} results)")
         except Exception as e:
             logger.warning(f"Failed to cache resumed job {job_id[:8]}: {e}")
+
+    except crawler_module.QuotaPausedError:
+        # Allowance exhausted mid-resume (PR2): pause-and-continue, same as
+        # fresh jobs — checkpoints + partial CSV carry to the next quota day.
+        await _finalize_quota_pause(job_id, output_path, quota_gate)
 
     except RuntimeError as e:
         if "was cancelled" in str(e):

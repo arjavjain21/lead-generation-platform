@@ -7929,7 +7929,13 @@ example.org,Jane Doe</pre>
             done: 'Done', partial: 'Partial', failed: 'Failed',
             abandoned: 'Abandoned', cancelled: 'Cancelled', stopped: 'Stopped',
         };
-        function jobStatusLabel(status) {
+        function jobStatusLabel(status, job) {
+            // Quota pause (2026-12-04): a 'stopped' job carrying quota_paused=1
+            // is NOT a manual stop — it hit the daily API allowance and
+            // continues after the reset. The badge must say so.
+            if (status === 'stopped' && job && job.quota_paused) {
+                return '⏸ Paused — daily quota';
+            }
             return JOB_STATUS_LABELS[status] || (status ? status.charAt(0).toUpperCase() + status.slice(1) : '');
         }
 
@@ -8294,7 +8300,7 @@ example.org,Jane Doe</pre>
         function enrichmentJobCardHtml(job, ctx) {
             ctx = ctx || {};
                         // Status display via the shared label map.
-                        let statusDisplay = jobStatusLabel(job.status);
+                        let statusDisplay = jobStatusLabel(job.status, job);
 
                         // HTML-escape a display string (filenames are
                         // user-controlled at upload time).
@@ -8990,7 +8996,7 @@ example.org,Jane Doe</pre>
         function scraperJobCardHtml(job) {
             {
                 // Status display via the shared label map.
-                let statusDisplay = jobStatusLabel(job.status);
+                let statusDisplay = jobStatusLabel(job.status, job);
                 const isPlacesJob = job.source_type === 'getleads_places';
 
                 const statusBadge = '<span class="job-status status-' + job.status + '">' + statusDisplay + '</span>';

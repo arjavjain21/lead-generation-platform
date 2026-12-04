@@ -881,6 +881,8 @@ class JobStoreBase:
         result_count: int = 0,
         quota_user_id: str | None = None,
         task_failed: bool = False,
+        api_attempts: int = 1,
+        windowed: bool = False,
     ) -> None:
         """Record a completed task checkpoint for scraper jobs.
 
@@ -891,6 +893,12 @@ class JobStoreBase:
         never attributed usage per job). ``task_failed`` distinguishes a
         completed task whose API call ultimately failed (still an attempt —
         the request was dispatched) from a successful one.
+
+        Windowed mode (PR2): the daily counter was already bumped when the
+        capacity window was claimed pre-dispatch (claim_quota_capacity), so
+        settlement only advances the by-job row — ``api_attempts`` may exceed
+        1 when the crawler retried the task (each retry is another upstream
+        request and was charged separately).
         """
         now = _now()
         self.conn.execute(
@@ -914,9 +922,10 @@ class JobStoreBase:
                 self.conn,
                 quota_user_id,
                 job_id,
-                attempts=1,
+                attempts=max(1, api_attempts),
                 tasks_completed=0 if task_failed else 1,
                 tasks_failed=1 if task_failed else 0,
+                daily_delta=0 if windowed else max(1, api_attempts),
             )
         self.conn.commit()
 

@@ -53,6 +53,9 @@ logger = logging.getLogger(__name__)
 # sharing the same processes.
 MAX_CONCURRENT_SCRAPER_JOBS = int(os.getenv("MAX_CONCURRENT_SCRAPER_JOBS", "6"))
 
+# How many oldest queued jobs the quota-aware claim inspects per tick (PR2).
+CLAIM_SCAN = int(os.getenv("SCRAPER_CLAIM_SCAN", "25"))
+
 # Per-worker cap. Without this, one worker's poll loop could claim every free
 # slot in a burst and recreate the single-process pileup (2026-08-24).
 SCRAPER_JOBS_PER_WORKER = int(os.getenv("SCRAPER_JOBS_PER_WORKER", "2"))
@@ -84,20 +87,39 @@ def claim_next_queued_scraper_job() -> str | None:
     Deliberately claims at most ONE job per call: both caps are re-checked on
     every call, so a burst of claims can never overshoot a limit even if a
     job finished and freed a slot between the count and the claim.
+
+    Quota-aware claiming (PR2): jobs whose non-admin owner has no allowance
+    left today are skipped (staying 'queued') — the dispatch loop re-checks
+    every few seconds, so they launch within seconds of the quota reset or
+    an admin raise. Admins are exempt. Scanning is bounded to the oldest
+    CLAIM_SCAN candidates so a deep backlog of exhausted users can't turn
+    each tick into a table scan.
     """
     conn = db.get_db()
     if count_running_scraper_jobs() >= MAX_CONCURRENT_SCRAPER_JOBS:
         return None
 
-    row = conn.execute(
-        """SELECT job_id FROM jobs
-           WHERE job_type='scraper' AND status='queued'
-           ORDER BY created_at ASC LIMIT 1"""
-    ).fetchone()
-    if not row:
+    rows = conn.execute(
+        """SELECT j.job_id, j.user_id, u.is_admin
+           FROM jobs j LEFT JOIN users u ON u.user_id = j.user_id
+           WHERE j.job_type='scraper' AND j.status='queued'
+           ORDER BY j.created_at ASC LIMIT ?""",
+        (CLAIM_SCAN,),
+    ).fetchall()
+    if not rows:
         return None
 
-    job_id = row["job_id"]
+    job_id = None
+    for row in rows:
+        if row["is_admin"]:
+            job_id = row["job_id"]
+            break
+        if db.get_user_available_quota(row["user_id"] or "", is_admin=False) > 0:
+            job_id = row["job_id"]
+            break
+    if job_id is None:
+        return None
+
     cursor = conn.execute(
         """UPDATE jobs SET status='running', updated_at=?
            WHERE job_id=? AND status='queued'""",

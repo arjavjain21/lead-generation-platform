@@ -231,11 +231,12 @@ def init_db() -> None:
             user_id     TEXT NOT NULL,
             date        TEXT NOT NULL,
             job_id      TEXT NOT NULL,
+            claimed     INTEGER NOT NULL DEFAULT 0,  -- capacity units claimed pre-dispatch (PR2 windows)
             attempts    INTEGER NOT NULL DEFAULT 0,  -- settled API attempts
             tasks_completed INTEGER NOT NULL DEFAULT 0,
             tasks_failed    INTEGER NOT NULL DEFAULT 0,
-            released    INTEGER NOT NULL DEFAULT 0,  -- capacity returned unused (PR2 windows)
-            uncertain   INTEGER NOT NULL DEFAULT 0,  -- unresolvable after a crash (PR3)
+            released    INTEGER NOT NULL DEFAULT 0,  -- capacity returned unused
+            uncertain   INTEGER NOT NULL DEFAULT 0,  -- unresolvable after a crash
             PRIMARY KEY (user_id, date, job_id)
         );
 
@@ -595,6 +596,25 @@ def init_db() -> None:
     if "tam_budget_mode" not in existing_columns:
         c.execute("ALTER TABLE jobs ADD COLUMN tam_budget_mode TEXT DEFAULT ''")
 
+    # Quota semantics PR2 (2026-12-04): capacity windows acquired BEFORE
+    # dispatch, and quota-pause distinct from manual stop. quota_paused=1 on
+    # a 'stopped' job means "paused at the daily allowance — auto-continues
+    # after reset"; resume_reason distinguishes crash-resume children from
+    # quota-continuation children (different retry budgets, PR3).
+    if "quota_paused" not in existing_columns:
+        c.execute("ALTER TABLE jobs ADD COLUMN quota_paused INTEGER DEFAULT 0")
+    if "resume_reason" not in existing_columns:
+        c.execute("ALTER TABLE jobs ADD COLUMN resume_reason TEXT DEFAULT ''")
+    # daily_api_requests_by_job predates the claimed column in production
+    # (PR-1 deploy) — guarded ALTER keeps fresh + existing installs aligned.
+    byjob_cols = {
+        r["name"] for r in c.execute("PRAGMA table_info(daily_api_requests_by_job)")
+    }
+    if byjob_cols and "claimed" not in byjob_cols:
+        c.execute(
+            "ALTER TABLE daily_api_requests_by_job ADD COLUMN claimed INTEGER NOT NULL DEFAULT 0"
+        )
+
     c.commit()
 
 
@@ -626,9 +646,11 @@ def settle_quota_usage(
     tasks_failed: int = 0,
     released: int = 0,
     uncertain: int = 0,
+    claimed: int = 0,
+    daily_delta: int | None = None,
     day: str | None = None,
 ) -> None:
-    """Settle usage into BOTH quota ledgers on the caller's open transaction.
+    """Settle usage into the quota ledgers on the caller's open transaction.
 
     Runs on the caller's connection WITHOUT committing, so it joins the
     caller's atomic unit (task-checkpoint write + usage settlement commit or
@@ -636,44 +658,168 @@ def settle_quota_usage(
     requests per crash, 2026-12-04 audit). Must be called between the
     caller's DML and the caller's commit().
 
-    ``attempts`` also advances daily_api_requests (the admission/enforcement
-    counter); the by-job row additionally carries completion outcome counts.
+    Semantics (PR2):
+      - ``daily_delta``: units added to daily_api_requests (the enforcement
+        counter). Defaults to ``attempts`` (window-less paths). Windowed
+        settlement passes 0 — the daily row moved at claim time.
+      - ``claimed``: capacity units claimed pre-dispatch (claims book
+        claimed + daily_delta, with ``attempts`` left for real outcomes).
+      - ``attempts``: settled API attempts (by-job attribution only when a
+        claim already carried the daily side).
     """
-    if attempts == 0 and tasks_completed == 0 and tasks_failed == 0 and released == 0 and uncertain == 0:
+    if (attempts == 0 and tasks_completed == 0 and tasks_failed == 0
+            and released == 0 and uncertain == 0 and claimed == 0):
         return
+    if daily_delta is None:
+        daily_delta = attempts
     today = day or _today_date()
-    conn.execute(
-        """
-        INSERT INTO daily_api_requests (user_id, date, request_count)
-        VALUES (?, ?, ?)
-        ON CONFLICT(user_id, date) DO UPDATE SET
-            request_count = request_count + ?
-        """,
-        (user_id, today, attempts, attempts),
-    )
+    if daily_delta:
+        conn.execute(
+            """
+            INSERT INTO daily_api_requests (user_id, date, request_count)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id, date) DO UPDATE SET
+                request_count = request_count + ?
+            """,
+            (user_id, today, daily_delta, daily_delta),
+        )
     conn.execute(
         """
         INSERT INTO daily_api_requests_by_job
-            (user_id, date, job_id, attempts, tasks_completed, tasks_failed, released, uncertain)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            (user_id, date, job_id, claimed, attempts, tasks_completed, tasks_failed, released, uncertain)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(user_id, date, job_id) DO UPDATE SET
+            claimed = claimed + excluded.claimed,
             attempts = attempts + excluded.attempts,
             tasks_completed = tasks_completed + excluded.tasks_completed,
             tasks_failed = tasks_failed + excluded.tasks_failed,
             released = released + excluded.released,
             uncertain = uncertain + excluded.uncertain
         """,
-        (user_id, today, job_id, attempts, tasks_completed, tasks_failed, released, uncertain),
+        (user_id, today, job_id, claimed, attempts, tasks_completed, tasks_failed, released, uncertain),
     )
 
 
+def claim_quota_capacity(user_id: str, job_id: str, requested: int) -> int:
+    """Atomically claim up to ``requested`` units of today's remaining quota.
+
+    PRE-DISPATCH acquisition (PR2): the runner calls this BEFORE making API
+    requests, so collective consumption across concurrent jobs/workers can
+    never exceed the user's daily allowance — every spent unit was inside a
+    claimed window, and windows are serialized by BEGIN IMMEDIATE.
+
+    Claims count as consumed immediately (conservative): a crash forfeits at
+    most one unearned window (≤ QUOTA_WINDOW units), reclaimed at resume via
+    release_quota_capacity(reconcile=True).
+
+    Returns the granted amount (0..requested); 0 = allowance exhausted.
+    """
+    if requested <= 0:
+        return 0
+    conn = get_db()
+    today = _today_date()
+    quota = get_user_daily_quota(user_id)
+    granted = 0
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT request_count FROM daily_api_requests WHERE user_id = ? AND date = ?",
+            (user_id, today),
+        ).fetchone()
+        used = int(row["request_count"]) if row else 0
+        available = quota - used
+        granted = max(0, min(requested, available))
+        if granted > 0:
+            settle_quota_usage(
+                conn, user_id, job_id, claimed=granted, daily_delta=granted, day=today,
+            )
+        conn.execute("COMMIT")
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    return granted
+
+
+def release_quota_capacity(user_id: str, job_id: str, reconcile: bool = False) -> int:
+    """Return a job's claimed-but-unsettled capacity to the daily allowance.
+
+    Clean finalize (``reconcile=False``): the unused remainder of the last
+    claimed window goes back to the user's allowance (daily counter drops,
+    by-job ``released`` rises).
+
+    Crash recovery (``reconcile=True``, PR3): same arithmetic, but the
+    returned units are also recorded as ``uncertain`` — the worker died with
+    them in flight, so whether the upstream API actually consumed them is
+    unknowable. We refund policy-wise but surface the uncertainty honestly.
+
+    Returns the number of units released.
+    """
+    conn = get_db()
+    today = _today_date()
+    released = 0
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            """SELECT claimed, attempts, released FROM daily_api_requests_by_job
+               WHERE user_id = ? AND date = ? AND job_id = ?""",
+            (user_id, today, job_id),
+        ).fetchone()
+        if row:
+            already = int(row["released"] or 0)
+            unused = max(0, int(row["claimed"] or 0) - int(row["attempts"] or 0) - already)
+            if unused > 0:
+                uncertain = unused if reconcile else 0
+                conn.execute(
+                    """UPDATE daily_api_requests_by_job
+                       SET released = released + ?, uncertain = uncertain + ?
+                       WHERE user_id = ? AND date = ? AND job_id = ?""",
+                    (unused, uncertain, user_id, today, job_id),
+                )
+                conn.execute(
+                    """UPDATE daily_api_requests
+                       SET request_count = MAX(0, request_count - ?)
+                       WHERE user_id = ? AND date = ?""",
+                    (unused, user_id, today),
+                )
+                released = unused
+        conn.execute("COMMIT")
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    return released
+
+
+def get_user_available_quota(user_id: str, is_admin: bool) -> int:
+    """Unclaimed allowance right now (quota − claimed/consumed today).
+
+    Admins are exempt — returns a large sentinel so callers' >0 checks pass.
+    """
+    if is_admin:
+        return 1 << 30
+    return max(0, get_user_daily_quota(user_id) - get_daily_request_count(user_id))
+
+
 def get_daily_request_count(user_id: str) -> int:
-    """Get the API request count for a user today."""
+    """Get the API request count for a user today.
+
+    Resilient to a missing ledger table (minimal test fixtures): reads
+    failing at the schema level read as 0 — same posture as
+    get_user_daily_quota. Production always has the table (init_db).
+    """
     c = get_db()
-    row = c.execute(
-        "SELECT request_count FROM daily_api_requests WHERE user_id = ? AND date = ?",
-        (user_id, _today_date())
-    ).fetchone()
+    try:
+        row = c.execute(
+            "SELECT request_count FROM daily_api_requests WHERE user_id = ? AND date = ?",
+            (user_id, _today_date())
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return 0
     return row["request_count"] if row else 0
 
 
@@ -827,9 +973,10 @@ def get_user_quota_overview(user_id: str, is_admin: bool) -> dict[str, any]:
 
     by_job: list[dict[str, any]] = []
     uncertain_total = 0
+    reserved = 0
     try:
         rows = conn.execute(
-            """SELECT j.job_id, j.attempts, j.tasks_completed, j.tasks_failed,
+            """SELECT j.job_id, j.claimed, j.attempts, j.tasks_completed, j.tasks_failed,
                       j.released, j.uncertain,
                       COALESCE(jb.display_name, jb.query) AS label,
                       jb.created_at, jb.status
@@ -841,6 +988,10 @@ def get_user_quota_overview(user_id: str, is_admin: bool) -> dict[str, any]:
         ).fetchall()
         for r in rows:
             uncertain_total += int(r["uncertain"] or 0)
+            reserved += max(
+                0,
+                int(r["claimed"] or 0) - int(r["attempts"] or 0) - int(r["released"] or 0),
+            )
             created_day = quota_day_for(
                 datetime.fromisoformat(r["created_at"])
             ) if r["created_at"] else today
@@ -848,6 +999,7 @@ def get_user_quota_overview(user_id: str, is_admin: bool) -> dict[str, any]:
                 "job_id": r["job_id"],
                 "label": (r["label"] or r["job_id"][:8])[:80],
                 "status": r["status"],
+                "claimed": int(r["claimed"] or 0),
                 "attempts": int(r["attempts"] or 0),
                 "tasks_completed": int(r["tasks_completed"] or 0),
                 "tasks_failed": int(r["tasks_failed"] or 0),
@@ -860,6 +1012,7 @@ def get_user_quota_overview(user_id: str, is_admin: bool) -> dict[str, any]:
     return {
         **status,
         "outstanding": outstanding,
+        "reserved": reserved,
         "jobs": by_job,
         "active_jobs": active_jobs,
         "uncertain": uncertain_total,

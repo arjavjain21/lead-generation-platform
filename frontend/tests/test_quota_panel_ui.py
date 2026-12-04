@@ -62,3 +62,12 @@ class TestPerJobBreakdown:
 
     def test_failed_tasks_rendered(self, html_content):
         assert "tasks_failed" in html_content
+
+
+class TestQuotaPausedBadge:
+    def test_status_label_distinguishes_quota_pause(self, html_content):
+        assert "quota_paused" in html_content
+        assert "Paused — daily quota" in html_content
+
+    def test_status_label_receives_job_context(self, html_content):
+        assert "jobStatusLabel(job.status, job)" in html_content

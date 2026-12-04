@@ -644,6 +644,7 @@ async def run_places_job(job_id: str, *, resume: bool = False) -> None:
         # ---- Finalize: concat + dedupe + exact count + cache store ---------
         part_paths = [OUTPUT_DIR / f"{job_id}.part{i}.csv" for i in range(n_parts)]
         out_path, n_rows, with_emails = _finalize_csv(job_id, part_paths)
+        _settle_places_quota(job_id, n_rows)
         emitter.emit({
             "phase": 3, "task_done": True, "new_results": n_rows,
             "status": "done",
@@ -681,6 +682,46 @@ async def run_places_job(job_id: str, *, resume: bool = False) -> None:
         _fail(job_id, message)
 
 
+def _settle_places_quota(job_id: str, rows: int) -> None:
+    """Bill Instant-DB rows against the owner's daily quota (PR2, 2026-12-04).
+
+    Places jobs previously GATED on the quota (est=1) but never recorded
+    usage — an accounting gap. Rows fetched = attempts; cached hits call
+    this with the fresh row count only (cache short-circuit settles 0 and
+    is skipped entirely). Admins are exempt. Best-effort: never fails a
+    done job over ledger trouble.
+    """
+    if rows <= 0:
+        return
+    try:
+        from shared import db as shared_db
+
+        job = job_store.get_store().get_job(job_id) or {}
+        user_id = job.get("user_id") or ""
+        if not user_id:
+            return
+        conn = shared_db.get_db()
+        urow = conn.execute(
+            "SELECT is_admin FROM users WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        if urow and urow["is_admin"]:
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        shared_db.settle_quota_usage(
+            conn, user_id, job_id, attempts=rows, tasks_completed=rows
+        )
+        conn.execute("COMMIT")
+    except Exception as exc:
+        logger.warning("Places job %s: quota settlement failed: %s", job_id, exc)
+        try:
+            from shared import db as shared_db
+
+            conn = shared_db.get_db()
+            conn.execute("ROLLBACK")
+        except Exception:
+            pass
+
+
 async def _finalize_partial(
     job_id: str,
     emitter: _Emitter,
@@ -694,6 +735,7 @@ async def _finalize_partial(
     store = job_store.get_store()
     part_paths = [OUTPUT_DIR / f"{job_id}.part{i}.csv" for i in sorted(done_parts)]
     out_path, n_rows, with_emails = _finalize_csv(job_id, part_paths)
+    _settle_places_quota(job_id, n_rows)
     expected_str = f" of ~{expected:,}" if expected else ""
     message = (
         f"PARTIAL: {n_rows:,}{expected_str} businesses saved ({with_emails:,} with email) — "

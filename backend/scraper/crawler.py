@@ -41,6 +41,15 @@ BACKOFF_BASE = 1.5
 REQUEST_TIMEOUT = 30
 CONCURRENCY = 8
 
+
+class QuotaPausedError(RuntimeError):
+    """Raised when the user's daily API allowance is exhausted mid-crawl.
+
+    Subclasses RuntimeError so the existing runner machinery (which pattern-
+    matches "was cancelled" on RuntimeError) handles it in the same family of
+    handlers without touching the cancellation path.
+    """
+
 OUTPUT_COLS = [
     "dedupe_key", "query", "center_name", "center_state", "center_lat", "center_lng", "zoom",
     "place_id", "business_id", "name", "category_name", "full_address", "city", "city_state",
@@ -211,8 +220,15 @@ async def _fetch_one(
     semaphore: asyncio.Semaphore,
     cancelled_jobs: Optional[set[str]] = None,
     job_id: Optional[str] = None,
+    charge: Optional[Callable[..., Any]] = None,
 ) -> list[dict[str, Any]]:
-    """Call the API once with retry/backoff. Returns raw item list."""
+    """Call the API once with retry/backoff. Returns raw item list.
+
+    ``charge`` (PR2 quota gate): async callable invoked before EVERY upstream
+    attempt (first try + retries — each is a billable request). When it
+    returns False the user's daily allowance is exhausted mid-retry and the
+    task gives up without dispatching.
+    """
     params = {
         "query": query,
         "limit": "1000",
@@ -230,6 +246,12 @@ async def _fetch_one(
         if cancelled_jobs and job_id and job_id in cancelled_jobs:
             logger.info("[job %s] Job cancelled before HTTP request", job_id[:8])
             raise RuntimeError(f"Job {job_id} was cancelled")
+
+        # Pre-dispatch capacity acquisition (PR2): must succeed before the
+        # request leaves the box, never only at checkpoint time.
+        if charge is not None:
+            if not await charge(1):
+                raise QuotaPausedError(f"Job {job_id} paused: daily allowance exhausted")
 
         try:
             async with semaphore:
@@ -305,6 +327,7 @@ async def run_crawl(
     expected_types: list[str] | None = None,
     cancelled_jobs: Optional[set[str]] = None,
     check_cancelled: Optional[callable] = None,
+    quota_gate: Optional[Any] = None,
 ) -> int:
     """
     Run the full crawl for a job. Writes results to output_path (CSV).
@@ -314,6 +337,10 @@ async def run_crawl(
     Args:
         check_cancelled: Optional async function that returns True if job is cancelled.
                       This is preferred over cancelled_jobs for cross-worker compatibility.
+        quota_gate: Optional pre-dispatch capacity gate (non-admin runs, PR2).
+                      When the user's daily allowance exhausts, unstarted tasks
+                      are skipped silently (no API call, no checkpoint) and
+                      run_crawl raises QuotaPausedError after draining.
     """
     if zooms is None:
         zooms = DEFAULT_ZOOMS
@@ -373,6 +400,12 @@ async def run_crawl(
                     logger.warning("[job %s] Failed to load existing keys: %s", job_id[:8], e)
 
             async def process_task(center: dict[str, Any], zoom: int, task_seq: int) -> int:
+                # Quota already exhausted by a sibling task: skip without an
+                # API call, checkpoint, or event — these tasks simply still
+                # belong to tomorrow's allowance (PR2 pause-and-continue).
+                if quota_gate is not None and quota_gate.exhausted:
+                    return 0
+
                 # Check if job was cancelled
                 if await is_cancelled():
                     logger.info("[job %s] Job cancelled, stopping at task %d/%d", job_id[:8], task_seq + 1, len(tasks))
@@ -380,8 +413,28 @@ async def run_crawl(
 
                 new_results = 0
                 task_failed = False
+                # Windowed runs count real charged attempts; window-less runs
+                # (admin jobs, tests) settle exactly 1 per completed task.
+                api_attempts = 0 if quota_gate is not None else 1
+                charge = quota_gate.acquire if quota_gate is not None else None
+
+                async def _charge(units: int = 1) -> bool:
+                    nonlocal api_attempts
+                    ok = await charge(units)
+                    if ok:
+                        api_attempts += units
+                    return ok
+
                 try:
-                    items = await _fetch_one(client, query, center, zoom, semaphore, cancelled_jobs, job_id)
+                    if charge is not None:
+                        items = await _fetch_one(
+                            client, query, center, zoom, semaphore, cancelled_jobs, job_id,
+                            charge=_charge,
+                        )
+                    else:
+                        items = await _fetch_one(
+                            client, query, center, zoom, semaphore, cancelled_jobs, job_id,
+                        )
 
                     # Check for cancellation after HTTP request
                     if await is_cancelled():
@@ -436,6 +489,21 @@ async def run_crawl(
                         job_id[:8], task_seq + 1, len(tasks), center["name"], zoom, new_results,
                     )
 
+                except QuotaPausedError:
+                    # Allowance ran out. If attempts were already charged for
+                    # this task they settle as a failed attempt below. If NOT
+                    # (a sibling exhausted the gate between our check and the
+                    # first charge), the task must NOT checkpoint — it never
+                    # dispatched, so it stays pending for the resume.
+                    task_failed = True
+                    if quota_gate is not None:
+                        quota_gate.exhausted = True
+                    logger.warning(
+                        "[job %s] task %d/%d quota-paused mid-retry: %s zoom=%d (%d attempt(s) already charged)",
+                        job_id[:8], task_seq + 1, len(tasks), center["name"], zoom, api_attempts,
+                    )
+                    if api_attempts == 0:
+                        return 0
                 except Exception as e:
                     task_failed = True
                     logger.error(
@@ -454,6 +522,7 @@ async def run_crawl(
                         "total_results": len(seen_keys),
                         "task_done": True,
                         "task_failed": task_failed,
+                        "api_attempts": api_attempts,
                     })
                 except Exception as e:
                     # Progress/heartbeat writes must never kill the crawl.
@@ -492,5 +561,12 @@ async def run_crawl(
                     job_id[:8], len(failures), len(tasks),
                 )
                 raise failures[0]
+
+    if quota_gate is not None and quota_gate.exhausted:
+        # Every in-flight task drained cleanly above; raise AFTER the output
+        # file context closed so partial results + checkpoints are durable.
+        # The runner finalizes this as a quota pause (status='stopped',
+        # quota_paused=1) that resumes from checkpoints after the reset.
+        raise QuotaPausedError(f"Job {job_id} paused: daily allowance exhausted")
 
     return len(seen_keys)
