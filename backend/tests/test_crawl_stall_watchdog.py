@@ -120,3 +120,78 @@ class TestStallWatchdog:
         assert job["status"] == "failed"
         assert "stalled" in (job["error"] or "").lower()
         assert job["is_resumable"] == 1  # auto-resume may continue it
+
+
+class TestWatchdogFalsePositives:
+    def test_healthy_slow_crawl_not_interrupted(self, senv, tmp_path, monkeypatch):
+        """Tasks completing every ~0.3s with a 3s stall threshold must run to
+        completion — the worst HEALTHY gap is one retry ladder (~2.5 min of
+        backoffs) and even that sits inside the 30-min default with 10x
+        margin. Only zero-completion silence trips the watchdog."""
+        job_id = "slow-ok-1"
+        store = ScraperJobStore(db.get_db())
+        store.create_scraper_job(job_id=job_id, user_id="u-stall", query="q", regions={}, total_tasks=3)
+
+        async def slow_crawl(**kwargs):
+            for i in range(3):
+                await asyncio.sleep(0.3)  # slow-ish task
+                await kwargs["on_progress"]({
+                    "task_seq": i, "total_tasks": 3, "center_name": "A",
+                    "center_state": "TS", "zoom": 10, "new_results": 0,
+                    "total_results": 0, "task_done": True, "task_failed": False,
+                    "api_attempts": 1,
+                })
+            return 5
+
+        from scraper import crawler as crawler_module
+        monkeypatch.setattr(crawler_module, "run_crawl", slow_crawl)
+        monkeypatch.setattr(scraper_routes, "CRAWL_STALL_TIMEOUT_MIN", 0.05)  # 3s
+        real_sleep = asyncio.sleep
+
+        async def fast_sleep(seconds):
+            return await real_sleep(min(seconds, 0.2))
+
+        monkeypatch.setattr(scraper_routes.asyncio, "sleep", fast_sleep)
+
+        out = tmp_path / "slow.csv"
+        asyncio.run(scraper_routes._run_job(
+            job_id=job_id, user_id="u-stall", is_admin=True, query="q",
+            filtered_centers=[{"name": "A", "state": "TS", "lat": 1.0, "lng": 2.0}],
+            api_key="k", output_path=out,
+        ))
+        job = ScraperJobStore(db.get_db()).get_job(job_id)
+        assert job["status"] == "done", f"healthy slow crawl must finish, got {job['status']}: {job['error']}"
+
+    def test_day_crossing_release_refunds_yesterdays_row(self, senv):
+        """A run that claimed yesterday and finished today must return the
+        unused tail to YESTERDAY's allowance row (where it was debited)."""
+        uid = "u-stall"
+        yesterday = "2026-12-03"
+        today = "2026-12-04"
+        conn = db.get_db()
+        conn.execute(
+            "INSERT INTO daily_api_requests (user_id, date, request_count) VALUES (?, ?, 25)",
+            (uid, yesterday),
+        )
+        conn.execute(
+            """INSERT INTO daily_api_requests_by_job
+               (user_id, date, job_id, claimed, attempts) VALUES (?, ?, 'cross-day', 25, 10)""",
+            (uid, yesterday),
+        )
+        conn.execute(
+            "INSERT INTO daily_api_requests (user_id, date, request_count) VALUES (?, ?, 0)",
+            (uid, today),
+        )
+        conn.commit()
+        refunded = db.release_quota_capacity(uid, "cross-day")
+        assert refunded == 15
+        y = conn.execute(
+            "SELECT request_count FROM daily_api_requests WHERE user_id=? AND date=?",
+            (uid, yesterday),
+        ).fetchone()
+        t = conn.execute(
+            "SELECT request_count FROM daily_api_requests WHERE user_id=? AND date=?",
+            (uid, today),
+        ).fetchone()
+        assert y["request_count"] == 10  # refunded where debited
+        assert t["request_count"] == 0   # today untouched

@@ -780,36 +780,41 @@ def release_quota_capacity(user_id: str, job_id: str, reconcile: bool = False) -
     them in flight, so whether the upstream API actually consumed them is
     unknowable. We refund policy-wise but surface the uncertainty honestly.
 
+    Quota-day transitions (final verification, 2026-12-04): refunds scan
+    EVERY day-row the job claimed against, not just today's — a run that
+    claimed at 23:58 IST and finished after midnight must return
+    yesterday's unused tail to yesterday's allowance, where it was debited.
+
     Returns the number of units released.
     """
     conn = get_db()
-    today = _today_date()
     released = 0
     try:
         conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute(
-            """SELECT claimed, attempts, released FROM daily_api_requests_by_job
-               WHERE user_id = ? AND date = ? AND job_id = ?""",
-            (user_id, today, job_id),
-        ).fetchone()
-        if row:
+        rows = conn.execute(
+            """SELECT date, claimed, attempts, released FROM daily_api_requests_by_job
+               WHERE user_id = ? AND job_id = ? AND released < claimed - attempts""",
+            (user_id, job_id),
+        ).fetchall()
+        for row in rows:
             already = int(row["released"] or 0)
             unused = max(0, int(row["claimed"] or 0) - int(row["attempts"] or 0) - already)
-            if unused > 0:
-                uncertain = unused if reconcile else 0
-                conn.execute(
-                    """UPDATE daily_api_requests_by_job
-                       SET released = released + ?, uncertain = uncertain + ?
-                       WHERE user_id = ? AND date = ? AND job_id = ?""",
-                    (unused, uncertain, user_id, today, job_id),
-                )
-                conn.execute(
-                    """UPDATE daily_api_requests
-                       SET request_count = MAX(0, request_count - ?)
-                       WHERE user_id = ? AND date = ?""",
-                    (unused, user_id, today),
-                )
-                released = unused
+            if unused <= 0:
+                continue
+            uncertain = unused if reconcile else 0
+            conn.execute(
+                """UPDATE daily_api_requests_by_job
+                   SET released = released + ?, uncertain = uncertain + ?
+                   WHERE user_id = ? AND date = ? AND job_id = ?""",
+                (unused, uncertain, user_id, row["date"], job_id),
+            )
+            conn.execute(
+                """UPDATE daily_api_requests
+                   SET request_count = MAX(0, request_count - ?)
+                   WHERE user_id = ? AND date = ?""",
+                (unused, user_id, row["date"]),
+            )
+            released += unused
         conn.execute("COMMIT")
     except Exception:
         try:
