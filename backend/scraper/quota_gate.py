@@ -47,6 +47,13 @@ class QuotaGate:
         self.claimed_total = 0    # units booked from the daily allowance
         self.settled_total = 0    # units settled at task outcomes
         self.exhausted = False    # allowance hit — crawl should stop scheduling
+        # Serializes window claims: the crawler runs 8 tasks concurrently and
+        # every task charges pre-dispatch — without the lock, sibling acquires
+        # race on balance=0, fire redundant claims, and a claim that returns 0
+        # (because the FIRST claimant already took the remaining allowance)
+        # wrongly flags exhaustion mid-run. Found live by the 2026-12-04
+        # quota drill (job paused at 5/15 with 2 window units still in hand).
+        self._claim_lock = asyncio.Lock()
 
     async def acquire(self, units: int = 1) -> bool:
         """Reserve ``units`` before dispatching API requests.
@@ -54,19 +61,20 @@ class QuotaGate:
         Returns False when today's allowance is exhausted — callers must stop
         scheduling further tasks (they will run after the next reset).
         """
-        while self.balance < units and not self.exhausted:
-            granted = await asyncio.to_thread(
-                db.claim_quota_capacity, self.user_id, self.job_id, self.window
-            )
-            if granted <= 0:
-                self.exhausted = True
-                break
-            self.balance += granted
-            self.claimed_total += granted
-        if self.balance < units:
-            return False
-        self.balance -= units
-        return True
+        async with self._claim_lock:
+            while self.balance < units and not self.exhausted:
+                granted = await asyncio.to_thread(
+                    db.claim_quota_capacity, self.user_id, self.job_id, self.window
+                )
+                if granted <= 0:
+                    self.exhausted = True
+                    break
+                self.balance += granted
+                self.claimed_total += granted
+            if self.balance < units:
+                return False
+            self.balance -= units
+            return True
 
     def settle_snapshot(self, attempts: int) -> int:
         """Fold settled attempts into the running totals (checkpoint path).

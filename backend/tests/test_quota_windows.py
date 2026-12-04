@@ -382,3 +382,35 @@ class TestAdminAndAvailable:
         uid = _user(qenv, quota=100)
         db.claim_quota_capacity(uid, "ja", 30)
         assert db.get_user_available_quota(uid, is_admin=False) == 70
+
+
+class TestConcurrentAcquireRace:
+    def test_concurrent_acquires_do_not_false_exhaust(self, qenv):
+        """Regression (2026-12-04 drill): 8 tasks charging concurrently against
+        a 15-unit allowance must dispatch exactly 15 and never mark exhausted
+        while balance remains — the pre-lock gate raced sibling claims into
+        granted=0 → false exhaustion → premature pause at 5/15."""
+        from scraper.quota_gate import QuotaGate
+
+        uid = _user(qenv, quota=15)
+        gate = QuotaGate(uid, "jrace", window=25)
+
+        async def scenario():
+            results = []
+            acquired = 0
+
+            async def one_task():
+                nonlocal acquired
+                ok = await gate.acquire(1)
+                results.append(ok)
+                if ok:
+                    acquired += 1
+
+            await asyncio.gather(*[one_task() for _ in range(20)])
+            return acquired
+
+        acquired = asyncio.run(scenario())
+        assert acquired == 15            # exactly the allowance
+        assert gate.exhausted            # and NOW genuinely exhausted
+        assert gate.claimed_total == 15  # no duplicate claims from the race
+        assert db.get_daily_request_count(uid) == 15
