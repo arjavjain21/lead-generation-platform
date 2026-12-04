@@ -47,6 +47,92 @@ def _override(user_id=OWNER, is_admin=False):
     return {_auth.get_current_user_with_api_key: lambda: _make_user(user_id, is_admin)}
 
 
+@pytest.fixture(autouse=True)
+def _isolated_db(tmp_path, monkeypatch):
+    """Full DB isolation (2026-12-04): this suite previously inserted
+    ext-api-* users/jobs into the REAL jobs.db and relied on per-test
+    _cleanup() — an interrupted run (or a create-path the fixture list
+    missed) leaked 36 phantom rows into production, 10 of which sat in
+    'running' and saturated the dispatcher's concurrency cap. Everything now
+    lives in a throwaway DB (pattern: tests/test_admin_user_mgmt.py).
+    """
+    import sqlite3 as _sq
+
+    shared_db = tmp_path / "ext_api_test.db"
+    monkeypatch.setattr(db, "DB_PATH", shared_db)
+    monkeypatch.setattr(db._local, "conn", None, raising=False)
+    monkeypatch.setattr(_auth, "DB_PATH", shared_db)
+    monkeypatch.setattr(_auth._local, "conn", None, raising=False)
+    monkeypatch.setattr(db, "_quota_cache", {})
+    db.init_db()
+    _auth.init_auth_db()
+    conn = db.get_db()
+    existing = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)")}
+    for col, ddl in (
+        ("is_resumable", "INTEGER DEFAULT 1"),
+        ("restart_count", "INTEGER DEFAULT 0"),
+        ("checkpoint_count", "INTEGER DEFAULT 0"),
+        ("display_name", "TEXT"),
+    ):
+        if col not in existing:
+            conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS task_checkpoints (
+            job_id TEXT, center_name TEXT, center_state TEXT, zoom INTEGER,
+            result_count INTEGER, completed_at TEXT, checkpoint_time TEXT,
+            PRIMARY KEY (job_id, center_name, center_state, zoom))"""
+    )
+    for col, ddl in (
+        ("cancelled_at", "TEXT"),
+        ("hidden_from_ui", "INTEGER DEFAULT 0"),
+    ):
+        if col not in existing:
+            conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
+    # scraped_cache lives in the cache module's own DDL (not init_db) —
+    # verbatim copy of the production schema.
+    conn.executescript("""CREATE TABLE scraped_cache (
+    -- Cache identification
+    cache_id TEXT PRIMARY KEY,  -- hash(query + region_signature)
+
+    -- Query parameters
+    query TEXT NOT NULL,
+    region_signature TEXT NOT NULL,  -- hash of regions JSON
+    regions TEXT NOT NULL,  -- Full regions JSON for reconstruction
+
+    -- Result metadata
+    total_results INTEGER NOT NULL,
+    result_file_path TEXT NOT NULL,
+
+    -- Cache management
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,  -- created_at + 60 days
+    last_accessed_at TEXT,
+    access_count INTEGER DEFAULT 1,
+    is_partial BOOLEAN DEFAULT 0,  -- True if job was stopped mid-way
+    percentage_complete REAL DEFAULT 100.0,  -- For partial results
+
+    -- Data integrity
+    checksum TEXT,  -- SHA256 of result file
+    status TEXT NOT NULL DEFAULT 'active',  -- 'active', 'expired', 'deleted'
+
+    -- Job reference
+    job_id TEXT,  -- Original job ID that created this cache entry
+    user_id TEXT  -- User who created the cache entry
+, zoom_signature TEXT DEFAULT '', expected_types_signature TEXT DEFAULT '');
+CREATE INDEX idx_cache_lookup ON scraped_cache(query, region_signature, expires_at, status);
+CREATE INDEX idx_cache_expiry ON scraped_cache(expires_at, status);
+CREATE INDEX idx_cache_query ON scraped_cache(query, status);
+CREATE INDEX idx_cache_job ON scraped_cache(job_id);""")
+    conn.commit()
+    yield
+    try:
+        db.get_db().close()
+    except Exception:
+        pass
+    db._local.conn = None
+
+
 @pytest.fixture()
 def client():
     c = TestClient(main.app)
@@ -346,8 +432,10 @@ class TestCreateJob:
         _mk_user_row(conn, OWNER)
         main.app.dependency_overrides.update(_override(OWNER))
         try:
-            with mock.patch.object(ext.db, "check_daily_request_limit",
-                                   return_value=(False, "Daily limit exceeded.")):
+            # PR2 (2026-12-04): external 429 fires only when ZERO allowance
+            # remains today (size overshoot no longer rejects — multi-day).
+            with mock.patch.object(ext.db, "get_user_available_quota",
+                                   return_value=0):
                 r = client.post("/api/external/scraper/jobs", json={
                     "query": "zz-ext-test q", "mode": "cities", "country": "us",
                     "cities": ["Austin"], "prefer_cache": False,

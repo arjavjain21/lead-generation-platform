@@ -579,7 +579,9 @@ class TestImplCreateJob:
         _make_test_user(conn, uid)
         try:
             with mock.patch.dict(os.environ, {"SCRAPER_TECH_KEY": "k"}):
-                with mock.patch.object(ext.db, "check_daily_request_limit", return_value=(False, "Daily limit exceeded.")):
+                # PR2 (2026-12-04): 429 fires when ZERO allowance remains
+                # (size overshoot no longer rejects — multi-day semantics).
+                with mock.patch.object(ext.db, "get_user_available_quota", return_value=0):
                     with pytest.raises(ext.ExternalError) as ei:
                         ext.impl_create_job(_make_user(uid), _create_req(prefer_cache=False), source="API")
             assert ei.value.code == "quota_exceeded"

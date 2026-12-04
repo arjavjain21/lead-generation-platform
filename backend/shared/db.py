@@ -605,6 +605,25 @@ def init_db() -> None:
         c.execute("ALTER TABLE jobs ADD COLUMN quota_paused INTEGER DEFAULT 0")
     if "resume_reason" not in existing_columns:
         c.execute("ALTER TABLE jobs ADD COLUMN resume_reason TEXT DEFAULT ''")
+    # Fresh-install parity (2026-12-04): these legacy columns exist in every
+    # long-lived install (added ad-hoc over 2026-06..09) but were never in the
+    # base CREATE, so a fresh init_db() produced a jobs table the stores'
+    # INSERTs rejected ("no such column"). Guarded ALTERs keep both aligned.
+    for col, ddl in (
+        ("cancelled_at", "TEXT"),
+        ("cascade_config", "TEXT DEFAULT ''"),
+        ("checkpoint_count", "INTEGER DEFAULT 0"),
+        ("first_name_col", "TEXT DEFAULT ''"),
+        ("group_name", "TEXT"),
+        ("hidden_from_ui", "INTEGER DEFAULT 0"),
+        ("is_resumable", "INTEGER DEFAULT 1"),
+        ("last_name_col", "TEXT DEFAULT ''"),
+        ("max_results", "INTEGER DEFAULT 5"),
+        ("name_col", "TEXT DEFAULT ''"),
+        ("restart_count", "INTEGER DEFAULT 0"),
+    ):
+        if col not in existing_columns:
+            c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
     # daily_api_requests_by_job predates the claimed column in production
     # (PR-1 deploy) — guarded ALTER keeps fresh + existing installs aligned.
     byjob_cols = {
