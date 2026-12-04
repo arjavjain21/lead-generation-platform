@@ -605,6 +605,12 @@ def init_db() -> None:
         c.execute("ALTER TABLE jobs ADD COLUMN quota_paused INTEGER DEFAULT 0")
     if "resume_reason" not in existing_columns:
         c.execute("ALTER TABLE jobs ADD COLUMN resume_reason TEXT DEFAULT ''")
+    # PR4 (2026-12-04): durable runner-phase marker. The 2026-12-03 stall
+    # (job aed4d1a3: crawl finished at 06:33, runner hung inside gather for
+    # 16h with live heartbeats) was undiagnosable because journald rotated
+    # the logs — the phase lives on the job row now.
+    if "runner_phase" not in existing_columns:
+        c.execute("ALTER TABLE jobs ADD COLUMN runner_phase TEXT DEFAULT ''")
     # Fresh-install parity (2026-12-04): these legacy columns exist in every
     # long-lived install (added ad-hoc over 2026-06..09) but were never in the
     # base CREATE, so a fresh init_db() produced a jobs table the stores'

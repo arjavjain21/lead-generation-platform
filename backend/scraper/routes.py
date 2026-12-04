@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import sqlite3
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,6 +45,13 @@ DATA_DIR.mkdir(exist_ok=True)
 OUTPUT_DIR.mkdir(exist_ok=True)
 
 router = APIRouter(prefix="/api/scraper", tags=["scraper"])
+
+# Crawl stall watchdog (PR4, 2026-12-04): cancel a crawl whose event loop is
+# alive but where no task has completed for this many minutes (incident
+# aed4d1a3 sat 16h in that state). 0 disables. Normal tasks complete in
+# seconds; the worst legit gap is a full retry ladder (~2 min) or a slow
+# checkpoint flush — 30 min is far outside healthy variance.
+CRAWL_STALL_TIMEOUT_MIN = float(os.getenv("CRAWL_STALL_TIMEOUT_MIN", "30"))
 
 # Per-job asyncio Events to wake SSE consumers
 _job_signals: dict[str, asyncio.Event] = {}
@@ -2192,7 +2200,18 @@ async def _run_job(
     # Mirrors enrichment/routes.py and phone_enrichment/routes.py.
     store.heartbeat(job_id)  # initial heartbeat so last_heartbeat is non-NULL immediately
 
+    # Stall watchdog state (PR4): the 2026-12-03 incident (aed4d1a3) had the
+    # crawl's event loop ALIVE (heartbeats flowing) but one coroutine inside
+    # gather awaiting something that never resolved for 16 hours — runner
+    # wedged between the last checkpoint and finalization. on_progress
+    # refreshes last_progress_monotonic; the heartbeat loop cancels the crawl
+    # task when no task completes for CRAWL_STALL_TIMEOUT_MIN minutes.
+    last_progress = {"t": time.monotonic()}
+    crawl_task: "asyncio.Task[int] | None" = None
+    stall_cancelled = False
+
     async def heartbeat_loop():
+        nonlocal stall_cancelled
         try:
             while True:
                 await asyncio.sleep(30)
@@ -2201,6 +2220,21 @@ async def _run_job(
                     heartbeat_store.heartbeat(job_id)
                 except Exception as hb_err:
                     logger.warning("Heartbeat failed for %s: %s", job_id, hb_err)
+                if (
+                    crawl_task is not None
+                    and not crawl_task.done()
+                    and CRAWL_STALL_TIMEOUT_MIN > 0
+                    and (time.monotonic() - last_progress["t"])
+                    > CRAWL_STALL_TIMEOUT_MIN * 60
+                ):
+                    logger.error(
+                        "Scraper job %s: crawl stalled — no task completion for %.0f min. "
+                        "Cancelling the crawl; checkpoints preserved and auto-resume "
+                        "will continue the remaining work.",
+                        job_id[:8], CRAWL_STALL_TIMEOUT_MIN,
+                    )
+                    crawl_task.cancel()
+                    stall_cancelled = True
         except asyncio.CancelledError:
             pass
 
@@ -2211,6 +2245,7 @@ async def _run_job(
         # This fixes the progress counter bug where background tasks couldn't commit
         progress_store = job_store.get_store()
         progress_store.append_event(job_id, seq[0], event)
+        last_progress["t"] = time.monotonic()
 
         # Write task checkpoint when task completes
         if event.get("task_done"):
@@ -2245,7 +2280,8 @@ async def _run_job(
         def check_cancelled_db(jid: str) -> bool:
             return store.is_job_cancelled(jid)
 
-        result_count = await crawler_module.run_crawl(
+        store.set_runner_phase(job_id, "crawling")
+        crawl_task = asyncio.create_task(crawler_module.run_crawl(
             job_id=job_id,
             query=query,
             centers=filtered_centers,
@@ -2256,16 +2292,19 @@ async def _run_job(
             cancelled_jobs=cancelled_jobs,  # Pass for backward compatibility
             check_cancelled=check_cancelled_db,  # Database check (cross-worker)
             quota_gate=quota_gate,
-        )
+        ))
+        result_count = await crawl_task
 
         # Clean finish: hand the unused tail of the last claimed window back.
         if quota_gate is not None:
             await quota_gate.release()
 
+        store.set_runner_phase(job_id, "finalizing")
         store.set_done(job_id, str(output_path))
         logger.info("Scraper job %s done — %d unique results", job_id[:8], result_count)
 
         # Store results in cache for future use
+        store.set_runner_phase(job_id, "caching")
         logger.info("Job %s attempting cache write (path=%s, exists=%s)", job_id[:8], output_path, output_path.exists())
         try:
             from . import cache as cache_module
@@ -2301,6 +2340,25 @@ async def _run_job(
             logger.info(f"Job {job_id[:8]} results cached ({result_count} results)")
         except Exception as e:
             logger.warning(f"Failed to cache job {job_id[:8]}: {e}")
+
+    except asyncio.CancelledError:
+        if stall_cancelled:
+            # Watchdog fired: the crawl was wedged with zero task completions
+            # past CRAWL_STALL_TIMEOUT_MIN. Checkpoints + partial CSV are
+            # durable; mark failed-but-resumable so PR3 auto-resume continues
+            # (bounded by the crash-retry cap).
+            if quota_gate is not None:
+                try:
+                    await quota_gate.reconcile()
+                except Exception as rel_err:
+                    logger.warning("Stall reconcile %s failed: %s", job_id[:8], rel_err)
+            store.set_failed(job_id, (
+                f"Crawl stalled — no task completed for {CRAWL_STALL_TIMEOUT_MIN:.0f} "
+                "minutes (watchdog cancelled it). Results so far are saved; the job "
+                "resumes automatically from its checkpoints."
+            ))
+        else:
+            raise  # external cancellation (worker shutdown) — let it propagate
 
     except crawler_module.QuotaPausedError:
         # Daily allowance exhausted mid-run (PR2). Finalize as a quota pause:
@@ -2408,7 +2466,12 @@ async def _run_job_with_tasks(
     # the rationale — prevents sibling-worker boots from reaping this live job.
     store.heartbeat(job_id)  # initial heartbeat so last_heartbeat is non-NULL immediately
 
+    last_progress = {"t": time.monotonic()}
+    bucket_task: "asyncio.Task[int] | None" = None
+    stall_cancelled = False
+
     async def heartbeat_loop():
+        nonlocal stall_cancelled
         try:
             while True:
                 await asyncio.sleep(30)
@@ -2417,6 +2480,20 @@ async def _run_job_with_tasks(
                     heartbeat_store.heartbeat(job_id)
                 except Exception as hb_err:
                     logger.warning("Heartbeat failed for %s: %s", job_id, hb_err)
+                if (
+                    bucket_task is not None
+                    and not bucket_task.done()
+                    and CRAWL_STALL_TIMEOUT_MIN > 0
+                    and (time.monotonic() - last_progress["t"])
+                    > CRAWL_STALL_TIMEOUT_MIN * 60
+                ):
+                    logger.error(
+                        "Resumed job %s: crawl stalled — no task completion for %.0f min. "
+                        "Cancelling; checkpoints preserved, auto-resume continues.",
+                        job_id[:8], CRAWL_STALL_TIMEOUT_MIN,
+                    )
+                    bucket_task.cancel()
+                    stall_cancelled = True
         except asyncio.CancelledError:
             pass
 
@@ -2425,6 +2502,7 @@ async def _run_job_with_tasks(
     async def on_progress(event: dict) -> None:
         progress_store = job_store.get_store()
         progress_store.append_event(job_id, seq[0], event)
+        last_progress["t"] = time.monotonic()
 
         if event.get("task_done"):
             center_name = event.get("center_name")
@@ -2498,23 +2576,22 @@ async def _run_job_with_tasks(
         # sequentially against the same file, so the running max IS the true
         # cumulative unique count.
         result_count = 0
+        store.set_runner_phase(job_id, "crawling")
         for bucket_zooms, bucket_centers in buckets.items():
-            result_count = max(
-                result_count,
-                await crawler_module.run_crawl(
-                    job_id=job_id,
-                    query=query,
-                    centers=bucket_centers,
-                    api_key=api_key,
-                    output_path=output_path,
-                    on_progress=on_progress,
-                    expected_types=expected_types,
-                    cancelled_jobs=cancelled_jobs,
-                    zooms=list(bucket_zooms),
-                    check_cancelled=store.is_job_cancelled,
-                    quota_gate=quota_gate,
-                ),
-            )
+            bucket_task = asyncio.create_task(crawler_module.run_crawl(
+                job_id=job_id,
+                query=query,
+                centers=bucket_centers,
+                api_key=api_key,
+                output_path=output_path,
+                on_progress=on_progress,
+                expected_types=expected_types,
+                cancelled_jobs=cancelled_jobs,
+                zooms=list(bucket_zooms),
+                check_cancelled=store.is_job_cancelled,
+                quota_gate=quota_gate,
+            ))
+            result_count = max(result_count, await bucket_task)
             # Quota exhaustion raises QuotaPausedError from run_crawl itself —
             # remaining buckets belong to the next quota day.
 
@@ -2523,7 +2600,9 @@ async def _run_job_with_tasks(
 
         if quota_gate is not None:
             await quota_gate.release()
+        store.set_runner_phase(job_id, "finalizing")
         store.set_done(job_id, str(output_path))
+        store.set_runner_phase(job_id, "done")
         logger.info("Resumed job %s done — %d results", job_id[:8], result_count)
 
         # Store results in cache for future use (mirrors _run_job behavior).
@@ -2561,6 +2640,21 @@ async def _run_job_with_tasks(
             logger.info(f"Resumed job {job_id[:8]} results cached ({result_count} results)")
         except Exception as e:
             logger.warning(f"Failed to cache resumed job {job_id[:8]}: {e}")
+
+    except asyncio.CancelledError:
+        if stall_cancelled:
+            if quota_gate is not None:
+                try:
+                    await quota_gate.reconcile()
+                except Exception as rel_err:
+                    logger.warning("Stall reconcile %s failed: %s", job_id[:8], rel_err)
+            store.set_failed(job_id, (
+                f"Crawl stalled — no task completed for {CRAWL_STALL_TIMEOUT_MIN:.0f} "
+                "minutes (watchdog cancelled it). Results so far are saved; the job "
+                "resumes automatically from its checkpoints."
+            ))
+        else:
+            raise
 
     except crawler_module.QuotaPausedError:
         # Allowance exhausted mid-resume (PR2): pause-and-continue, same as

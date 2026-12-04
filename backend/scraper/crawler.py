@@ -40,6 +40,11 @@ MAX_RETRIES = 3
 BACKOFF_BASE = 1.5
 REQUEST_TIMEOUT = 30
 CONCURRENCY = 8
+# Explicit all-class timeout (PR4, 2026-12-04): a bare float on client.get
+# covers the request, but every class (connect/read/write/pool) gets its own
+# bound here so no phase of an attempt can wait unbounded — one leg of the
+# 16h aed4d1a3 stall was a coroutine inside gather that never resolved.
+REQUEST_HTTP_TIMEOUT = httpx.Timeout(REQUEST_TIMEOUT, connect=10.0, pool=10.0)
 
 
 class QuotaPausedError(RuntimeError):
@@ -255,7 +260,7 @@ async def _fetch_one(
 
         try:
             async with semaphore:
-                resp = await client.get(API_URL, params=params, timeout=REQUEST_TIMEOUT)
+                resp = await client.get(API_URL, params=params, timeout=REQUEST_HTTP_TIMEOUT)
 
             # Check for retryable status codes
             if _should_retry(resp.status_code):

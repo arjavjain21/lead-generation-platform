@@ -126,6 +126,24 @@ class JobStoreBase:
         )
         self.conn.commit()
 
+    def set_runner_phase(self, job_id: str, phase: str) -> None:
+        """Durable runner-phase marker (PR4, 2026-12-04): crawling →
+        finalizing → caching → done. Survives journald rotation so a wedged
+        runner is diagnosable from the job row alone. Best-effort — a missing
+        runner_phase column (older installs mid-deploy) must never fail a run.
+        """
+        try:
+            self.conn.execute(
+                "UPDATE jobs SET runner_phase=?, updated_at=? WHERE job_id=?",
+                (phase, _now(), job_id),
+            )
+            self.conn.commit()
+        except sqlite3.Error:
+            try:
+                self.conn.rollback()
+            except sqlite3.Error:
+                pass
+
     def set_done(self, job_id: str, output_path: str) -> None:
         self.conn.execute(
             "UPDATE jobs SET status='done', output_path=?, updated_at=? WHERE job_id=?",

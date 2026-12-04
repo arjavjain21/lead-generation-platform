@@ -312,6 +312,19 @@ GETLEADS_PLACES_POLL_S=5              # async-export poll interval
 GETLEADS_PLACES_EXPORT_TIMEOUT_S=1800 # overall export deadline per job
 # Shares GETLEADS_API_KEY + the shared "getleads" 100-RPM limiter bucket with enrichment getleads_client.
 # Budget: account-wide google_maps fair use (50K rows/day, 500K/mo) — prechecked in every job; gauge: GET /api/scraper/places/fair-use
+
+# Quota semantics overhaul (2026-12-04, PR1-4) — daily quota is an API CONSUMPTION
+# limit (IST-midnight day), NOT an extraction-size cap; jobs larger than the allowance
+# pause at the limit and continue automatically after each reset (checkpoint-resume).
+QUOTA_TZ=Asia/Kolkata                  # quota-day boundary timezone (deploy inside 00:00-18:30 UTC for zero-transition)
+QUOTA_WINDOW=25                        # pre-dispatch capacity window size (claims per BEGIN IMMEDIATE round-trip)
+CRAWL_STALL_TIMEOUT_MIN=30             # watchdog: cancel a crawl with zero task completions for N min (0=off)
+AUTO_RESUME_SCRAPER_ENABLED=true       # scraper crash auto-resume (independent of legacy AUTO_RESUME_ENABLED, which stays enrichment-only)
+SCRAPER_QUOTA_RESUME_MAX_DAYS=30       # per-chain cap on automatic day-to-day quota continuations
+SCRAPER_CLAIM_SCAN=25                  # dispatcher quota-aware claim: how many oldest queued jobs to scan per tick
+# Ledgers: daily_api_requests (per user-day) + daily_api_requests_by_job (per job-day:
+# claimed/attempts/completed/failed/released/uncertain). jobs.quota_paused + resume_reason
+# distinguish quota pauses from manual stops; jobs.runner_phase survives journald rotation.
 ```
 
 ## PostgreSQL Companion Database
