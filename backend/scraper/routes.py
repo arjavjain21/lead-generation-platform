@@ -500,7 +500,7 @@ async def estimate_tasks(req: StartJobRequest, current_user: dict = Depends(auth
     else:
         task_count = centers_module.estimate_task_count(filtered_centers)
     is_admin = current_user.get("is_admin", False)
-    quota_status = db.get_api_quota_status(current_user["user_id"], is_admin)
+    quota_status = db.get_user_quota_overview(current_user["user_id"], is_admin)
 
     # Check if user has enough quota
     can_proceed = True
@@ -521,6 +521,9 @@ async def estimate_tasks(req: StartJobRequest, current_user: dict = Depends(auth
         "quota": quota_status,
         "can_proceed": can_proceed,
         "quota_message": quota_message,
+        "needed": task_count,
+        "fits_today": can_proceed,
+        "multi_day_supported": False,
     }
 
 
@@ -844,10 +847,19 @@ async def estimate_scraper_job(
         raise HTTPException(status_code=422, detail=detail)
 
     total_tasks = centers_module.estimate_task_count(filtered_centers)
+    # Quota context (2026-12-04): the scope hint needs needed-vs-available so
+    # users see quota reality BEFORE clicking Start, not in a post-failure
+    # alert. Admins get is_admin (exempt). multi_day_supported is false until
+    # PR2/PR3 land (pause-and-continue); the UI copy keys off it.
+    quota = db.get_user_quota_overview(current_user["user_id"], is_admin=bool(current_user.get("is_admin")))
     return {
         "center_count": len(filtered_centers),
         "total_tasks": total_tasks,
         "warnings": errors or [],
+        "quota": quota,
+        "needed": total_tasks,
+        "fits_today": bool(quota.get("is_admin") or total_tasks <= (quota.get("remaining") or 0)),
+        "multi_day_supported": False,
     }
 
 
@@ -2035,7 +2047,6 @@ async def _run_job(
     store = job_store.get_store()
     store.set_running(job_id)
     seq = [0]
-    requests_made = [0]  # Track actual API requests made
     # Initialize result_count up-front so the cancelled-job partial-cache path
     # (which runs in the `except RuntimeError` branch below) can safely reference
     # it even when run_crawl raised before returning. Without this, a cancelled
@@ -2078,7 +2089,12 @@ async def _run_job(
                     center_name=event.get("center_name"),
                     center_state=event.get("center_state"),
                     zoom=event.get("zoom"),
-                    result_count=event.get("new_results", 0)
+                    result_count=event.get("new_results", 0),
+                    # Atomic usage settlement joins the checkpoint commit
+                    # (2026-12-04): one transaction per task, exact under
+                    # crash, attributed per job. Admins are exempt (None).
+                    quota_user_id=None if is_admin else user_id,
+                    task_failed=bool(event.get("task_failed")),
                 )
             except Exception as e:
                 logger.warning(f"Failed to write checkpoint for {job_id[:8]}: {e}")
@@ -2088,14 +2104,6 @@ async def _run_job(
         if sig:
             sig.set()
             sig.clear()
-
-        # Track API requests - each completed task = 1 API request
-        # Only track for non-admin users
-        if event.get("task_done") and not is_admin:
-            requests_made[0] += 1
-            # Record the request (record in batch every 10 requests to reduce DB writes)
-            if requests_made[0] % 10 == 0:
-                db.record_api_requests(user_id, 10)
 
     try:
         # Create database-based cancellation checker for cross-worker compatibility
@@ -2114,12 +2122,8 @@ async def _run_job(
             check_cancelled=check_cancelled_db,  # Database check (cross-worker)
         )
 
-        # Record any remaining requests (non-multiple of 10)
-        if not is_admin and requests_made[0] % 10 != 0:
-            db.record_api_requests(user_id, requests_made[0] % 10)
-
         store.set_done(job_id, str(output_path))
-        logger.info("Scraper job %s done — %d unique results, %d API requests", job_id[:8], result_count, requests_made[0])
+        logger.info("Scraper job %s done — %d unique results", job_id[:8], result_count)
 
         # Store results in cache for future use
         logger.info("Job %s attempting cache write (path=%s, exists=%s)", job_id[:8], output_path, output_path.exists())
@@ -2250,7 +2254,6 @@ async def _run_job_with_tasks(
     store = job_store.get_store()
     store.set_running(job_id)
     seq = [0]
-    requests_made = [0]
 
     # Start heartbeat task (updates last_heartbeat every 30s). See _run_job for
     # the rationale — prevents sibling-worker boots from reaping this live job.
@@ -2281,7 +2284,11 @@ async def _run_job_with_tasks(
             result_count = event.get("new_results", 0)
 
             progress_store.write_task_checkpoint(
-                job_id, center_name, center_state, zoom, result_count
+                job_id, center_name, center_state, zoom, result_count,
+                # Atomic usage settlement joins the checkpoint commit
+                # (2026-12-04). Admins are exempt (None).
+                quota_user_id=None if is_admin else user_id,
+                task_failed=bool(event.get("task_failed")),
             )
 
         seq[0] += 1
@@ -2289,12 +2296,6 @@ async def _run_job_with_tasks(
         if sig:
             sig.set()
             sig.clear()
-
-        # Track API requests
-        if event.get("task_done") and not is_admin:
-            requests_made[0] += 1
-            if requests_made[0] % 10 == 0:
-                db.record_api_requests(user_id, 10)
 
     try:
         # Group pending (center, zoom) tasks by the exact set of zooms each
@@ -2359,10 +2360,6 @@ async def _run_job_with_tasks(
                     check_cancelled=store.is_job_cancelled,
                 ),
             )
-
-        # Record remaining requests
-        if not is_admin and requests_made[0] % 10 != 0:
-            db.record_api_requests(user_id, requests_made[0] % 10)
 
         # Persist final result_count before marking done
         store.update_result_count(job_id, result_count)

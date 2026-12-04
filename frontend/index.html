@@ -554,6 +554,24 @@
         }
         .scraper-scope-hint .scope-icon { flex-shrink: 0; margin-top: 1px; }
 
+        /* Quota panel (2026-12-04): daily API consumption strip above the
+           Start button — limit / consumed / outstanding / reset, plus a
+           per-job breakdown of today's usage (overnight carryover flagged). */
+        .scraper-quota-panel {
+            margin-top: 0.6rem; padding: 0.55rem 0.8rem; border-radius: 8px;
+            font-size: 0.82rem; line-height: 1.5; background: #f8fafc;
+            color: #334155; border: 1px solid #e2e8f0;
+        }
+        .scraper-quota-panel .quota-line strong { color: #0f172a; }
+        .scraper-quota-panel .quota-warn { color: #b45309; font-weight: 600; }
+        .scraper-quota-panel .quota-details { margin-top: 0.35rem; }
+        .scraper-quota-panel .quota-details summary { cursor: pointer; color: #2563eb; font-size: 0.8rem; }
+        .scraper-quota-panel .quota-job {
+            display: flex; justify-content: space-between; gap: 0.6rem;
+            padding: 0.2rem 0; border-bottom: 1px dashed #e2e8f0; font-size: 0.78rem;
+        }
+        .scraper-quota-panel .quota-job .carry { color: #b45309; }
+
         /* ── Jobs filter toolbar: compact rows ── */
         #page-scraper .scraper-status-row,
         #page-scraper .scraper-search-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center; }
@@ -1442,6 +1460,13 @@
                             <a href="#" id="downloadZipsTemplate" style="font-size:0.85rem;color:var(--primary-500);text-decoration:none;"><i data-lucide="download" class="icon icon-sm" style="vertical-align:text-bottom"></i> Download zip codes template CSV</a>
                         </div>
                     </div>
+                </div>
+                <div id="scraperQuotaPanel" class="scraper-quota-panel" style="display:none;" aria-live="polite">
+                    <div class="quota-line" id="scraperQuotaLine"></div>
+                    <details class="quota-details" id="scraperQuotaDetails" style="display:none;">
+                        <summary>Per-job usage today</summary>
+                        <div id="scraperQuotaJobs"></div>
+                    </details>
                 </div>
                 <div class="scraper-start-row">
                     <button class="btn btn-primary" id="startScraperJob">Start Scraper Job</button>
@@ -5148,22 +5173,79 @@ example.org,Jane Doe</pre>
                 if (!res.ok) { hintEl.style.display = 'none'; return; }
                 const data = await res.json();
                 scraperScopeCacheKey = cacheKey;
+                renderScraperQuotaPanel(data.quota);
                 const tasks = data.total_tasks || 0;
                 const centers = data.center_count || 0;
                 const duration = formatTaskDuration(tasks);
                 const isLarge = tasks > 20000;
-                hintEl.className = 'scraper-scope-hint' + (isLarge ? ' scope-large' : '');
+                const quota = data.quota || {};
+                let quotaNote = '';
+                if (!quota.is_admin && typeof quota.remaining === 'number') {
+                    const needed = data.needed || tasks;
+                    if (needed > quota.remaining) {
+                        quotaNote = data.multi_day_supported
+                            ? ' Needs ~' + Math.ceil(needed / Math.max(quota.remaining, 1)) + ' quota days — it will pause at the daily limit and continue automatically after each reset.'
+                            : ' Exceeds today’s remaining quota (' + quota.remaining.toLocaleString() + ' left) — narrow the region or wait for the reset.';
+                    }
+                }
+                hintEl.className = 'scraper-scope-hint' + ((isLarge || quotaNote) ? ' scope-large' : '');
                 hintEl.innerHTML =
-                    '<span class="scope-icon">' + (isLarge ? '⚠️' : '📍') + '</span><span>'
+                    '<span class="scope-icon">' + ((isLarge || quotaNote) ? '⚠️' : '📍') + '</span><span>'
                     + '<strong>≈ ' + tasks.toLocaleString() + ' tasks</strong> (' + centers.toLocaleString() + ' areas × 3 zoom levels) · ' + duration + '. '
-                    + (isLarge
+                    + (isLarge && !quotaNote
                         ? 'This is a full-country scan and will take hours. Narrow to specific states or cities for much faster results.'
                         : 'You can keep working — progress streams live and partial results download anytime.')
+                    + quotaNote
                     + '</span>';
                 hintEl.style.display = 'flex';
             } catch (e) {
                 hintEl.style.display = 'none'; // hint is advisory — never block the form
             }
+        }
+
+        // ── Quota panel (2026-12-04) ────────────────────────────────────────
+        // Always-on strip above Start: limit / consumed / outstanding / reset
+        // + per-job breakdown of today's usage (overnight carryover flagged).
+        function renderScraperQuotaPanel(quota) {
+            const panel = document.getElementById('scraperQuotaPanel');
+            if (!panel) return;
+            if (!quota || quota.is_admin) { panel.style.display = 'none'; return; }
+            const line = document.getElementById('scraperQuotaLine');
+            const details = document.getElementById('scraperQuotaDetails');
+            const jobsEl = document.getElementById('scraperQuotaJobs');
+            const reset = quota.resets_at ? new Date(quota.resets_at) : null;
+            const resetLabel = reset
+                ? reset.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + ' ' + (quota.timezone || '').split('/').pop()
+                : 'midnight';
+            const nf = (n) => (n || 0).toLocaleString();
+            let html = '<strong>Daily API quota:</strong> '
+                + nf(quota.used) + ' consumed · '
+                + nf(quota.remaining) + ' available'
+                + ' of ' + nf(quota.limit) + ' — resets ' + resetLabel + '.';
+            if (quota.outstanding > 0) {
+                html += ' <span class="quota-warn">' + nf(quota.outstanding) + ' requests of work still queued/running</span>';
+            }
+            if (quota.uncertain > 0) {
+                html += ' <span class="quota-warn">(+' + nf(quota.uncertain) + ' unreconciled from a crashed run)</span>';
+            }
+            line.innerHTML = html;
+            const jobs = quota.jobs || [];
+            if (jobs.length > 0) {
+                let jhtml = '';
+                jobs.forEach(j => {
+                    const carry = j.started_previous_day ? ' <span class="carry">(started on a previous day — usage carries into today)</span>' : '';
+                    jhtml += '<div class="quota-job"><span>'
+                        + (j.label || j.job_id.slice(0, 8)) + carry + '</span><span>'
+                        + nf(j.attempts) + ' requests · ' + nf(j.tasks_completed) + ' tasks'
+                        + (j.tasks_failed ? ' · ' + nf(j.tasks_failed) + ' failed' : '')
+                        + '</span></div>';
+                });
+                jobsEl.innerHTML = jhtml;
+                details.style.display = 'block';
+            } else {
+                details.style.display = 'none';
+            }
+            panel.style.display = 'block';
         }
 
         function scheduleScraperScopeHint() {
@@ -5640,6 +5722,9 @@ example.org,Jane Doe</pre>
                     startScraperProgressStream(currentJobId);
                     // Auto-refresh jobs list to show new job
                     loadScraperJobs();
+                    // Refresh the quota panel so outstanding work shows immediately
+                    scraperScopeCacheKey = null;
+                    updateScraperScopeHint();
                     // Make sure the progress panel is in view — the strongest
                     // "it worked" signal is the live progress card itself.
                     document.getElementById('scraperProgress').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -5647,6 +5732,9 @@ example.org,Jane Doe</pre>
                 } else {
                     const err = await res.json();
                     alert('Failed to start: ' + (err.detail || 'Unknown error'));
+                    // Quota state may have changed (rejection) — refresh the panel
+                    scraperScopeCacheKey = null;
+                    updateScraperScopeHint();
                     setButtonLoading(btn, false, 'Start Scraper Job');
                 }
             } catch (e) {

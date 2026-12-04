@@ -379,6 +379,7 @@ async def run_crawl(
                     raise RuntimeError(f"Job {job_id} was cancelled")
 
                 new_results = 0
+                task_failed = False
                 try:
                     items = await _fetch_one(client, query, center, zoom, semaphore, cancelled_jobs, job_id)
 
@@ -436,6 +437,7 @@ async def run_crawl(
                     )
 
                 except Exception as e:
+                    task_failed = True
                     logger.error(
                         "[job %s] task %d/%d FAILED: %s zoom=%d — %s",
                         job_id[:8], task_seq + 1, len(tasks), center["name"], zoom, e,
@@ -451,6 +453,7 @@ async def run_crawl(
                         "new_results": new_results,
                         "total_results": len(seen_keys),
                         "task_done": True,
+                        "task_failed": task_failed,
                     })
                 except Exception as e:
                     # Progress/heartbeat writes must never kill the crawl.

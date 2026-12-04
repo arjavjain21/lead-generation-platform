@@ -878,9 +878,20 @@ class JobStoreBase:
         center_name: str,
         center_state: str,
         zoom: int,
-        result_count: int = 0
+        result_count: int = 0,
+        quota_user_id: str | None = None,
+        task_failed: bool = False,
     ) -> None:
-        """Record a completed task checkpoint for scraper jobs."""
+        """Record a completed task checkpoint for scraper jobs.
+
+        When ``quota_user_id`` is set (non-admin scraper runs), the usage
+        settlement upserts join THIS transaction: checkpoint + quota ledger
+        commit or roll back together (2026-12-04 audit — replaces the old
+        batch-of-10 side-channel that lost up to 9 requests per crash and
+        never attributed usage per job). ``task_failed`` distinguishes a
+        completed task whose API call ultimately failed (still an attempt —
+        the request was dispatched) from a successful one.
+        """
         now = _now()
         self.conn.execute(
             """
@@ -896,6 +907,17 @@ class JobStoreBase:
             "UPDATE jobs SET checkpoint_count = (SELECT COUNT(*) FROM task_checkpoints WHERE job_id = ?) WHERE job_id = ?",
             (job_id, job_id)
         )
+
+        if quota_user_id:
+            from shared.db import settle_quota_usage
+            settle_quota_usage(
+                self.conn,
+                quota_user_id,
+                job_id,
+                attempts=1,
+                tasks_completed=0 if task_failed else 1,
+                tasks_failed=1 if task_failed else 0,
+            )
         self.conn.commit()
 
     def get_task_checkpoints(self, job_id: str) -> list[dict[str, Any]]:

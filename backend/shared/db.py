@@ -15,8 +15,9 @@ import os
 import sqlite3
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,20 @@ _local = threading.local()
 DEFAULT_USER_DAILY_QUOTA = int(os.getenv("DEFAULT_USER_DAILY_QUOTA", "100000"))
 # Legacy alias kept one release so any straggler reference keeps resolving.
 NON_ADMIN_DAILY_REQUEST_LIMIT = DEFAULT_USER_DAILY_QUOTA
+
+# Quota-day boundary (2026-12-04 audit): the daily allowance used to roll at
+# 00:00 UTC = 05:30 IST, so overnight jobs silently billed the "next" day for
+# an all-IST user base (Rashi incident: 40,770 surprise requests). The quota
+# day now rolls at midnight in QUOTA_TZ (default Asia/Kolkata — fixed UTC+5:30,
+# no DST). Deployment note: ship inside the 00:00–18:30 UTC window, where the
+# IST date string equals the UTC date string, so no row gets a fresh allowance.
+QUOTA_TZ_NAME = os.getenv("QUOTA_TZ", "Asia/Kolkata")
+try:
+    QUOTA_TZ = ZoneInfo(QUOTA_TZ_NAME)
+except Exception:  # unknown tz name — fall back to the previous behavior
+    logger.warning("QUOTA_TZ %r unavailable — falling back to UTC", QUOTA_TZ_NAME)
+    QUOTA_TZ = timezone.utc
+    QUOTA_TZ_NAME = "UTC"
 
 # 60s per-process cache for resolved per-user quotas: the limit check runs on
 # hot scraper/external paths and the SELECT should not repeat per request.
@@ -63,7 +78,10 @@ def get_user_daily_quota(user_id: str) -> int:
         row = get_db().execute(
             "SELECT daily_quota FROM users WHERE user_id = ?", (user_id,)
         ).fetchone()
-        if row is not None and row["daily_quota"]:
+        # IS NOT NULL semantics (2026-12-04): 0 is a real override (block all
+        # scraping for that user), only NULL falls back to the env default.
+        # The old truthy check silently ignored an admin's explicit 0.
+        if row is not None and row["daily_quota"] is not None:
             quota = int(row["daily_quota"])
     except sqlite3.Error:
         pass
@@ -199,10 +217,26 @@ def init_db() -> None:
         CREATE TABLE IF NOT EXISTS daily_api_requests (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id     TEXT NOT NULL,
-            date        TEXT NOT NULL,  -- UTC date in YYYY-MM-DD format
+            date        TEXT NOT NULL,  -- quota-day date (QUOTA_TZ) in YYYY-MM-DD format
             request_count INTEGER NOT NULL DEFAULT 0,
             UNIQUE(user_id, date),
             FOREIGN KEY (user_id) REFERENCES users(user_id)
+        );
+
+        -- Per-job usage attribution (2026-12-04 audit): one row per job per
+        -- quota-day, settled atomically with the task checkpoint. Lets the
+        -- quota panel explain WHERE today's usage came from — including work
+        -- done by jobs STARTED on a previous quota-day (overnight carryover).
+        CREATE TABLE IF NOT EXISTS daily_api_requests_by_job (
+            user_id     TEXT NOT NULL,
+            date        TEXT NOT NULL,
+            job_id      TEXT NOT NULL,
+            attempts    INTEGER NOT NULL DEFAULT 0,  -- settled API attempts
+            tasks_completed INTEGER NOT NULL DEFAULT 0,
+            tasks_failed    INTEGER NOT NULL DEFAULT 0,
+            released    INTEGER NOT NULL DEFAULT 0,  -- capacity returned unused (PR2 windows)
+            uncertain   INTEGER NOT NULL DEFAULT 0,  -- unresolvable after a crash (PR3)
+            PRIMARY KEY (user_id, date, job_id)
         );
 
         CREATE INDEX IF NOT EXISTS idx_job_events_job_seq
@@ -565,8 +599,72 @@ def init_db() -> None:
 
 
 def _today_date() -> str:
-    """Return today's UTC date in YYYY-MM-DD format."""
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    """Return today's quota-day date in YYYY-MM-DD format (QUOTA_TZ calendar)."""
+    return datetime.now(QUOTA_TZ).strftime("%Y-%m-%d")
+
+
+def quota_resets_at(now: datetime | None = None) -> datetime:
+    """Next midnight in QUOTA_TZ (aware datetime). Quota day boundary."""
+    current = now.astimezone(QUOTA_TZ) if now else datetime.now(QUOTA_TZ)
+    tomorrow = (current + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    return tomorrow
+
+
+def quota_day_for(ts: datetime) -> str:
+    """Quota-day date string for an arbitrary aware datetime (attribution)."""
+    return ts.astimezone(QUOTA_TZ).strftime("%Y-%m-%d")
+
+
+def settle_quota_usage(
+    conn: sqlite3.Connection,
+    user_id: str,
+    job_id: str,
+    attempts: int = 0,
+    tasks_completed: int = 0,
+    tasks_failed: int = 0,
+    released: int = 0,
+    uncertain: int = 0,
+    day: str | None = None,
+) -> None:
+    """Settle usage into BOTH quota ledgers on the caller's open transaction.
+
+    Runs on the caller's connection WITHOUT committing, so it joins the
+    caller's atomic unit (task-checkpoint write + usage settlement commit or
+    roll back together — closing the batch-of-10 window that lost up to 9
+    requests per crash, 2026-12-04 audit). Must be called between the
+    caller's DML and the caller's commit().
+
+    ``attempts`` also advances daily_api_requests (the admission/enforcement
+    counter); the by-job row additionally carries completion outcome counts.
+    """
+    if attempts == 0 and tasks_completed == 0 and tasks_failed == 0 and released == 0 and uncertain == 0:
+        return
+    today = day or _today_date()
+    conn.execute(
+        """
+        INSERT INTO daily_api_requests (user_id, date, request_count)
+        VALUES (?, ?, ?)
+        ON CONFLICT(user_id, date) DO UPDATE SET
+            request_count = request_count + ?
+        """,
+        (user_id, today, attempts, attempts),
+    )
+    conn.execute(
+        """
+        INSERT INTO daily_api_requests_by_job
+            (user_id, date, job_id, attempts, tasks_completed, tasks_failed, released, uncertain)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, date, job_id) DO UPDATE SET
+            attempts = attempts + excluded.attempts,
+            tasks_completed = tasks_completed + excluded.tasks_completed,
+            tasks_failed = tasks_failed + excluded.tasks_failed,
+            released = released + excluded.released,
+            uncertain = uncertain + excluded.uncertain
+        """,
+        (user_id, today, job_id, attempts, tasks_completed, tasks_failed, released, uncertain),
+    )
 
 
 def get_daily_request_count(user_id: str) -> int:
@@ -600,12 +698,24 @@ def check_daily_request_limit(user_id: str, is_admin: bool, estimated_requests: 
 
     if projected_count > daily_limit:
         remaining = daily_limit - current_count
-        return False, (
-            f"Daily API request limit exceeded. You have used {current_count:,} of "
-            f"{daily_limit:,} daily requests. "
-            f"Remaining: {remaining:,}. Please try again tomorrow or ask an "
-            f"admin to raise your daily quota."
+        reset_dt = quota_resets_at()
+        reset_label = reset_dt.strftime("%I:%M %p").lstrip("0")
+        head = (
+            f"This job needs ~{estimated_requests:,} API requests but only "
+            f"{remaining:,} remain today (used {current_count:,} of {daily_limit:,})."
         )
+        if estimated_requests > daily_limit:
+            tail = (
+                f" Its scope exceeds a full day's quota — narrow the region or "
+                f"ask an admin to raise your daily quota."
+            )
+        else:
+            tail = (
+                f" Narrow the region, wait for the quota reset at {reset_label} "
+                f"{QUOTA_TZ_NAME.split('/')[-1]} time, or ask an admin to raise "
+                f"your daily quota."
+            )
+        return False, head + tail
 
     return True, ""
 
@@ -647,7 +757,8 @@ def get_api_quota_status(user_id: str, is_admin: bool) -> dict[str, any]:
         - limit: The daily limit (None for admins)
         - used: Number of requests used today
         - remaining: Number of requests remaining (None for admins)
-        - resets_at: When the quota resets (midnight UTC)
+        - resets_at: When the quota resets (next midnight in QUOTA_TZ)
+        - timezone: The quota timezone name
     """
     if is_admin:
         return {
@@ -655,6 +766,7 @@ def get_api_quota_status(user_id: str, is_admin: bool) -> dict[str, any]:
             "used": 0,
             "remaining": None,
             "resets_at": None,
+            "timezone": QUOTA_TZ_NAME,
             "is_admin": True
         }
 
@@ -662,17 +774,95 @@ def get_api_quota_status(user_id: str, is_admin: bool) -> dict[str, any]:
     daily_limit = get_user_daily_quota(user_id)
     remaining = max(0, daily_limit - used)
 
-    # Calculate reset time (midnight UTC tomorrow)
-    tomorrow = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    from datetime import timedelta
-    tomorrow += timedelta(days=1)
-
     return {
         "limit": daily_limit,
         "used": used,
         "remaining": remaining,
-        "resets_at": tomorrow.isoformat(),
+        "resets_at": quota_resets_at().isoformat(),
+        "timezone": QUOTA_TZ_NAME,
         "is_admin": False
+    }
+
+
+def get_user_quota_overview(user_id: str, is_admin: bool) -> dict[str, any]:
+    """Full quota picture for the scraper UI panel (2026-12-04 audit).
+
+    Distinguishes:
+      - consumed:  settled API attempts against today's quota day
+      - outstanding: total remaining workload of the user's queued/running
+        scraper jobs (can exceed the daily allowance — multi-day work)
+      - jobs: per-job attribution of today's consumption, flagged when the
+        job was STARTED on an earlier quota-day (overnight carryover)
+      - uncertain: attempts that could not be reconciled after a crash
+    Admins get is_admin=True and no numbers (exempt, unchanged behavior).
+    """
+    status = get_api_quota_status(user_id, is_admin)
+    if is_admin:
+        return {**status, "outstanding": 0, "jobs": [], "uncertain": 0}
+
+    today = _today_date()
+    conn = get_db()
+    outstanding = 0
+    active_jobs: list[dict[str, any]] = []
+    try:
+        rows = conn.execute(
+            """SELECT job_id, status, total_tasks, done_tasks, created_at,
+                      COALESCE(display_name, query) AS label
+               FROM jobs
+               WHERE user_id = ? AND job_type = 'scraper'
+                 AND status IN ('queued', 'running')""",
+            (user_id,),
+        ).fetchall()
+        for r in rows:
+            remaining_work = max(0, int(r["total_tasks"] or 0) - int(r["done_tasks"] or 0))
+            outstanding += remaining_work
+            active_jobs.append({
+                "job_id": r["job_id"],
+                "label": (r["label"] or "")[:80],
+                "status": r["status"],
+                "remaining_work": remaining_work,
+            })
+    except sqlite3.Error as exc:
+        logger.warning("quota overview: active-jobs query failed: %s", exc)
+
+    by_job: list[dict[str, any]] = []
+    uncertain_total = 0
+    try:
+        rows = conn.execute(
+            """SELECT j.job_id, j.attempts, j.tasks_completed, j.tasks_failed,
+                      j.released, j.uncertain,
+                      COALESCE(jb.display_name, jb.query) AS label,
+                      jb.created_at, jb.status
+               FROM daily_api_requests_by_job j
+               LEFT JOIN jobs jb ON jb.job_id = j.job_id
+               WHERE j.user_id = ? AND j.date = ?
+               ORDER BY j.attempts DESC""",
+            (user_id, today),
+        ).fetchall()
+        for r in rows:
+            uncertain_total += int(r["uncertain"] or 0)
+            created_day = quota_day_for(
+                datetime.fromisoformat(r["created_at"])
+            ) if r["created_at"] else today
+            by_job.append({
+                "job_id": r["job_id"],
+                "label": (r["label"] or r["job_id"][:8])[:80],
+                "status": r["status"],
+                "attempts": int(r["attempts"] or 0),
+                "tasks_completed": int(r["tasks_completed"] or 0),
+                "tasks_failed": int(r["tasks_failed"] or 0),
+                "uncertain": int(r["uncertain"] or 0),
+                "started_previous_day": created_day < today,
+            })
+    except sqlite3.Error as exc:
+        logger.warning("quota overview: by-job query failed: %s", exc)
+
+    return {
+        **status,
+        "outstanding": outstanding,
+        "jobs": by_job,
+        "active_jobs": active_jobs,
+        "uncertain": uncertain_total,
     }
 
 
