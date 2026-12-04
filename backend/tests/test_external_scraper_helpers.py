@@ -140,10 +140,82 @@ def _fake_estimate(centers_n=5):
 
 
 @pytest.fixture()
-def conn():
-    # Thread-local connection — do NOT close it: db.get_db() caches per
-    # thread, and closing poisons every later db call in this thread.
-    yield db.get_db()
+def conn(tmp_path, monkeypatch):
+    """Isolated DB (2026-12-04): this suite's user/job fixtures previously
+    wrote to the REAL jobs.db (an ext-quota-user row landed in production
+    during a full-suite run). tmp DB + schema parity, same thread-local
+    posture — do NOT close: db.get_db() caches per thread."""
+    import shared.auth as _auth
+    from scraper.job_store import ScraperJobStore  # noqa: F401  (schema refs)
+
+    shared_db = tmp_path / "ext_helpers_test.db"
+    monkeypatch.setattr(db, "DB_PATH", shared_db)
+    monkeypatch.setattr(db._local, "conn", None, raising=False)
+    monkeypatch.setattr(_auth, "DB_PATH", shared_db)
+    monkeypatch.setattr(_auth._local, "conn", None, raising=False)
+    monkeypatch.setattr(db, "_quota_cache", {})
+    db.init_db()
+    _auth.init_auth_db()
+    c = db.get_db()
+    existing = {r["name"] for r in c.execute("PRAGMA table_info(jobs)")}
+    for col, ddl in (
+        ("is_resumable", "INTEGER DEFAULT 1"),
+        ("restart_count", "INTEGER DEFAULT 0"),
+        ("checkpoint_count", "INTEGER DEFAULT 0"),
+        ("display_name", "TEXT"),
+        ("cancelled_at", "TEXT"),
+        ("hidden_from_ui", "INTEGER DEFAULT 0"),
+        ("group_name", "TEXT"),
+    ):
+        if col not in existing:
+            c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
+    c.execute(
+        """CREATE TABLE IF NOT EXISTS task_checkpoints (
+            job_id TEXT, center_name TEXT, center_state TEXT, zoom INTEGER,
+            result_count INTEGER, completed_at TEXT, checkpoint_time TEXT,
+            PRIMARY KEY (job_id, center_name, center_state, zoom))"""
+    )
+    # verbatim production cache schema (lives outside init_db)
+    c.executescript("""CREATE TABLE scraped_cache (
+    -- Cache identification
+    cache_id TEXT PRIMARY KEY,  -- hash(query + region_signature)
+
+    -- Query parameters
+    query TEXT NOT NULL,
+    region_signature TEXT NOT NULL,  -- hash of regions JSON
+    regions TEXT NOT NULL,  -- Full regions JSON for reconstruction
+
+    -- Result metadata
+    total_results INTEGER NOT NULL,
+    result_file_path TEXT NOT NULL,
+
+    -- Cache management
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,  -- created_at + 60 days
+    last_accessed_at TEXT,
+    access_count INTEGER DEFAULT 1,
+    is_partial BOOLEAN DEFAULT 0,  -- True if job was stopped mid-way
+    percentage_complete REAL DEFAULT 100.0,  -- For partial results
+
+    -- Data integrity
+    checksum TEXT,  -- SHA256 of result file
+    status TEXT NOT NULL DEFAULT 'active',  -- 'active', 'expired', 'deleted'
+
+    -- Job reference
+    job_id TEXT,  -- Original job ID that created this cache entry
+    user_id TEXT  -- User who created the cache entry
+, zoom_signature TEXT DEFAULT '', expected_types_signature TEXT DEFAULT '');
+CREATE INDEX idx_cache_lookup ON scraped_cache(query, region_signature, expires_at, status);
+CREATE INDEX idx_cache_expiry ON scraped_cache(expires_at, status);
+CREATE INDEX idx_cache_query ON scraped_cache(query, status);
+CREATE INDEX idx_cache_job ON scraped_cache(job_id);""")
+    c.execute(
+        """CREATE TABLE IF NOT EXISTS cache_stats (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, stat_key TEXT UNIQUE, stat_value INTEGER)"""
+    )
+    c.commit()
+    yield c
 
 
 # ---------------------------------------------------------------------------
