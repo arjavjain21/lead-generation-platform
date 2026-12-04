@@ -79,12 +79,19 @@ class ScraperJobStore(JobStoreBase):
         hours with no heartbeat. Reaping it would abandon a healthy backlog.
         A claimed job always heartbeats within seconds of launch, so
         running-only detection loses nothing.
+
+        NULL heartbeats count as stale (2026-12-04): a job claimed by a
+        worker that died before its first heartbeat never has a timestamp to
+        go stale, and the old strict '<' comparison silently skipped NULL
+        forever — 10 such rows (test-fixture leak) sat 'running' and
+        saturated the platform concurrency cap until manual cleanup.
         """
         rows = self.conn.execute(
             """SELECT job_id FROM jobs
                WHERE job_type='scraper'
                AND status='running'
-               AND datetime(last_heartbeat) < datetime('now', '-2 minutes')
+               AND (last_heartbeat IS NULL
+                    OR datetime(last_heartbeat) < datetime('now', '-2 minutes'))
                AND datetime(created_at) < datetime('now', '-3 minutes')"""
         ).fetchall()
         return [r["job_id"] for r in rows]

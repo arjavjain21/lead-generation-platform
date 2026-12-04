@@ -288,6 +288,10 @@ async def runtime_guard_loop(interval_seconds: float = GUARD_POLL_SECONDS) -> No
 
             scraper_routes.cleanup_stale_jobs()
             await maybe_auto_resume_scraper_jobs()
+            # PR3 (2026-12-04): continue quota-paused jobs once allowance
+            # exists (post-reset or after an admin raise).
+            from shared.auto_resume import maybe_continue_quota_paused_jobs
+            await maybe_continue_quota_paused_jobs()
         except asyncio.CancelledError:
             raise
         except Exception as exc:

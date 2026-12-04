@@ -1996,6 +1996,27 @@ async def _launch_claimed_job(job_id: str) -> None:
     api_key = os.getenv("SCRAPER_TECH_KEY", "")
     output_path = OUTPUT_DIR / f"{job_id}.csv"
 
+    # Crash reconciliation (PR3): a resume child whose parent DIED mid-run
+    # inherits the parent's claimed-but-unsettled capacity window — units the
+    # worker held in memory when it was killed. Refund them to the owner's
+    # allowance as *uncertain* (we cannot know whether the upstream API
+    # consumed them) before this child starts claiming fresh capacity.
+    parent_id = job.get("parent_job_id")
+    if parent_id and not is_admin:
+        try:
+            parent = store.get_job(parent_id)
+            if parent and parent.get("status") == "abandoned":
+                refunded = db.release_quota_capacity(user_id, parent_id, reconcile=True)
+                if refunded:
+                    logger.info(
+                        "Quota reconcile: job %s refunded %d uncertain units from crashed parent %s",
+                        job_id[:8], refunded, parent_id[:8],
+                    )
+        except Exception as recon_err:
+            logger.warning(
+                "Quota reconcile failed for %s (non-fatal): %s", job_id[:8], recon_err
+            )
+
     try:
         has_parent = bool(job.get("parent_job_id"))
         if has_parent:
@@ -2096,8 +2117,8 @@ async def _finalize_quota_pause(
     reset_label = db.quota_resets_at().strftime("%I:%M %p").lstrip("0")
     message = (
         "Paused — daily API quota exhausted for today. All results so far are "
-        f"saved and downloadable; the remaining tasks continue after the quota "
-        f"reset at {reset_label} IST. Resume manually anytime after the reset."
+        f"saved and downloadable; remaining tasks continue automatically after "
+        f"the quota reset at {reset_label} {db.QUOTA_TZ_NAME.split('/')[-1]} time."
     )
     try:
         conn = db.get_db()

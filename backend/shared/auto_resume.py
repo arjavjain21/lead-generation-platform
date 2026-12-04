@@ -69,6 +69,22 @@ SCRAPER_AUTO_RESUME_MAX_ABANDONED_AGE_MINUTES = float(
 
 AUTO_RESUME_ENABLED = os.getenv("AUTO_RESUME_ENABLED", "true").lower() in ("1", "true", "yes")
 
+# Scraper-specific kill-switch (PR3, 2026-12-04): INDEPENDENT of the legacy
+# AUTO_RESUME_ENABLED flag. Production ran with AUTO_RESUME_ENABLED=false
+# (set during an earlier incident), which silently disabled scraper crash
+# recovery too — both of 2026-12-03's abandoned jobs sat dead for hours. The
+# scraper machinery now defaults ON under its own flag; enrichment keeps
+# reading the legacy flag (unchanged operations posture).
+AUTO_RESUME_SCRAPER_ENABLED = os.getenv(
+    "AUTO_RESUME_SCRAPER_ENABLED", "true"
+).lower() in ("1", "true", "yes")
+
+# Quota continuation (PR3): max automatic day-to-day continuations for one
+# chain (a job paused at the daily allowance resumes daily until done).
+# Counted per chain on quota-reason children; the crash budget
+# (SCRAPER_AUTO_RESUME_MAX_RESTARTS) is separate.
+SCRAPER_QUOTA_RESUME_MAX_DAYS = int(os.getenv("SCRAPER_QUOTA_RESUME_MAX_DAYS", "30"))
+
 # Enrichment-specific: max automatic resume attempts per job CHAIN (counted on
 # the root job, mirroring the scraper cap). Per-generation counting resets on
 # every hop (each child starts restart_count=0), which is how the Aug 24
@@ -350,8 +366,15 @@ async def resume_one(job_id: str, user_id: str) -> bool:
         return False
 
 
-def claim_scraper_resume_job(job_id: str) -> "str | None":
-    """Atomically create the resume child for an abandoned scraper job.
+def claim_scraper_resume_job(job_id: str, reason: str = "crash") -> "str | None":
+    """Atomically create the resume child for an abandoned/quota-paused scraper job.
+
+    ``reason='crash'`` (default): the classic abandoned-job recovery — chain
+    attempt cap (SCRAPER_AUTO_RESUME_MAX_RESTARTS) applies.
+    ``reason='quota'`` (PR3): continuation of a job paused at the daily
+    allowance (status='stopped' + quota_paused=1) — does NOT consume the
+    crash budget; bounded by SCRAPER_QUOTA_RESUME_MAX_DAYS quota-children on
+    the chain instead. Child carries resume_reason for the distinction.
 
     Everything — the eligibility re-check, the chain attempt-count bump on
     the ROOT job, and the child row INSERT — happens inside ONE
@@ -387,9 +410,13 @@ def claim_scraper_resume_job(job_id: str) -> "str | None":
     new_child_id = str(_uuid.uuid4())
     copied_csv = output_dir / f"{new_child_id}.csv"
     try:
+        status_filter = (
+            "status='stopped' AND quota_paused=1" if reason == "quota"
+            else "status='abandoned'"
+        )
         parent = conn.execute(
-            """SELECT * FROM jobs
-               WHERE job_id=? AND job_type='scraper' AND status='abandoned'
+            f"""SELECT * FROM jobs
+               WHERE job_id=? AND job_type='scraper' AND {status_filter}
                  AND is_resumable=1""",
             (job_id,),
         ).fetchone()
@@ -421,8 +448,8 @@ def claim_scraper_resume_job(job_id: str) -> "str | None":
             # Re-check under the write lock: another claimant may have won
             # while we copied the CSV.
             parent = conn.execute(
-                """SELECT * FROM jobs
-                   WHERE job_id=? AND job_type='scraper' AND status='abandoned'
+                f"""SELECT * FROM jobs
+                   WHERE job_id=? AND job_type='scraper' AND {status_filter}
                      AND is_resumable=1
                      AND NOT EXISTS (SELECT 1 FROM jobs c WHERE c.parent_job_id = jobs.job_id)""",
                 (job_id,),
@@ -445,7 +472,24 @@ def claim_scraper_resume_job(job_id: str) -> "str | None":
                     break
                 root = row
                 hops += 1
-            if int(root["restart_count"] or 0) >= SCRAPER_AUTO_RESUME_MAX_RESTARTS:
+            if reason == "quota":
+                # Continuation budget: quota-reason children on the chain.
+                quota_children = int(conn.execute(
+                    """SELECT COUNT(*) n FROM jobs
+                       WHERE resume_reason='quota'
+                         AND (parent_job_id = ? OR parent_job_id IN (
+                             SELECT job_id FROM jobs WHERE parent_job_id = ?))""",
+                    (root["job_id"], root["job_id"]),
+                ).fetchone()["n"] or 0)
+                if quota_children >= SCRAPER_QUOTA_RESUME_MAX_DAYS:
+                    conn.execute("ROLLBACK")
+                    copied_csv.unlink(missing_ok=True)
+                    logger.info(
+                        "Quota continuation: chain of %s at %d-day cap — leaving paused",
+                        job_id[:8], quota_children,
+                    )
+                    return None
+            elif int(root["restart_count"] or 0) >= SCRAPER_AUTO_RESUME_MAX_RESTARTS:
                 conn.execute("ROLLBACK")
                 copied_csv.unlink(missing_ok=True)
                 logger.info(
@@ -453,22 +497,22 @@ def claim_scraper_resume_job(job_id: str) -> "str | None":
                     job_id[:8], root["restart_count"],
                 )
                 return None
-
-            conn.execute(
-                "UPDATE jobs SET restart_count = restart_count + 1, updated_at=? WHERE job_id=?",
-                (_utc_now_iso(), root["job_id"]),
-            )
+            else:
+                conn.execute(
+                    "UPDATE jobs SET restart_count = restart_count + 1, updated_at=? WHERE job_id=?",
+                    (_utc_now_iso(), root["job_id"]),
+                )
             now = _utc_now_iso()
             conn.execute(
                 """INSERT INTO jobs (job_id, user_id, job_type, status, parent_job_id,
                      query, regions, total_tasks, done_tasks, result_count,
-                     is_resumable, created_at, updated_at)
-                   VALUES (?, ?, 'scraper', 'queued', ?, ?, ?, ?, ?, ?, 1, ?, ?)""",
+                     is_resumable, resume_reason, created_at, updated_at)
+                   VALUES (?, ?, 'scraper', 'queued', ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)""",
                 (
                     new_child_id, parent["user_id"], job_id,
                     parent["query"], parent["regions"],
                     int(root["total_tasks"] or 0), int(root["done_tasks"] or 0),
-                    carried_rows, now, now,
+                    carried_rows, reason, now, now,
                 ),
             )
             conn.execute("COMMIT")
@@ -666,6 +710,69 @@ async def enrichment_runtime_guard_loop() -> None:
             logger.warning("Enrichment runtime guard pass failed (non-fatal): %s", exc)
 
 
+def get_quota_paused_continuation_candidates() -> list[dict[str, Any]]:
+    """Quota-paused jobs eligible for automatic continuation (PR3).
+
+    - status='stopped' AND quota_paused=1 (distinct from manual stop), root
+      of its chain (no child yet), still has remaining work, AND the owner
+      has allowance available right now — otherwise the dispatcher would
+      just hold the child in queue (fine, but we prefer creating the child
+      the moment capacity exists to keep the queue FIFO-honest).
+    """
+    conn = db.get_db()
+    rows = conn.execute(
+        """SELECT j.job_id, j.user_id, j.total_tasks, j.done_tasks, j.checkpoint_count
+           FROM jobs j
+           WHERE j.job_type='scraper'
+             AND j.status='stopped'
+             AND j.quota_paused=1
+             AND j.is_resumable=1
+             AND NOT EXISTS (SELECT 1 FROM jobs c WHERE c.parent_job_id = j.job_id)
+             AND COALESCE(j.checkpoint_count, j.done_tasks, 0) < COALESCE(j.total_tasks, 0)"""
+    ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        uid = r["user_id"] or ""
+        try:
+            urow = conn.execute(
+                "SELECT is_admin FROM users WHERE user_id = ?", (uid,)
+            ).fetchone()
+            if urow and urow["is_admin"]:
+                continue  # admins never quota-pause; defensive
+            if db.get_user_available_quota(uid, is_admin=False) <= 0:
+                continue
+        except sqlite3.Error:
+            continue
+        out.append(dict(r))
+    return out
+
+
+async def maybe_continue_quota_paused_jobs() -> None:
+    """Guard-loop pass (PR3): continue quota-paused jobs when allowance exists.
+
+    Creates one continuation child per paused chain (resume_reason='quota',
+    crash budget untouched, capped by SCRAPER_QUOTA_RESUME_MAX_DAYS). The
+    child is 'queued'; the dispatcher's existing concurrency caps and its
+    PR2 quota-aware claim decide when it actually launches.
+    """
+    if not AUTO_RESUME_SCRAPER_ENABLED:
+        return
+    try:
+        candidates = get_quota_paused_continuation_candidates()
+        if not candidates:
+            return
+        logger.info("Quota continuation: %d candidate(s)", len(candidates))
+        for job in candidates:
+            child = claim_scraper_resume_job(job["job_id"], reason="quota")
+            if child:
+                logger.info(
+                    "Quota continuation: %s -> child %s (resumes paused work)",
+                    job["job_id"][:8], child[:8],
+                )
+    except Exception as exc:
+        logger.warning("Quota continuation pass failed (non-fatal): %s", exc)
+
+
 async def maybe_auto_resume_scraper_jobs() -> None:
     """Scraper counterpart of maybe_auto_resume_abandoned_jobs.
 
@@ -675,8 +782,12 @@ async def maybe_auto_resume_scraper_jobs() -> None:
     _has_child_job (baked into the candidate query) and skips. The
     restart_count bump happens BEFORE the child insert, so even a crash
     between the two only ever over-counts attempts (safe direction).
+
+    PR3 (2026-12-04): gated by AUTO_RESUME_SCRAPER_ENABLED (default ON),
+    independent of the legacy AUTO_RESUME_ENABLED flag that production keeps
+    at false for enrichment.
     """
-    if not AUTO_RESUME_ENABLED:
+    if not AUTO_RESUME_SCRAPER_ENABLED:
         return
     try:
         candidates = get_recently_abandoned_scraper_jobs()
