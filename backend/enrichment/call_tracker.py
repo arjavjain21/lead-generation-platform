@@ -666,7 +666,16 @@ def backfill_call_log_daily() -> dict[str, int]:
     Aggregates one day at a time (small transactions, safe on the live DB).
     Days whose raw rows were already purged cannot be recovered — this
     guarantees every day still present in the raw log is counted before the
-    next purge discards it. Re-running recounts the same days (same numbers).
+    next purge discards it.
+
+    Incremental (2026-12-05): days already present in the rollup are skipped.
+    Each day's aggregation is a single atomic upsert transaction, so presence
+    in the rollup means it was fully counted. Before this, every process boot
+    re-aggregated ALL ~30 retained days (~21M raw rows, per gunicorn worker),
+    causing the ~60s "database is locked" storm after every restart
+    (docs/TEST_NOISE_REMEDIATION_2026-12-04.md §C / plan item P3). A day
+    absent from the rollup (crash mid-backfill, fresh install) is still fully
+    recounted — the catch-up guarantee is unchanged.
     """
     out: dict[str, int] = {"days": 0, "rows": 0}
     try:
@@ -674,7 +683,13 @@ def backfill_call_log_daily() -> dict[str, int]:
             days = [
                 r[0]
                 for r in conn.execute(
-                    "SELECT DISTINCT substr(ts,1,10) AS d FROM provider_call_log ORDER BY d"
+                    """
+                    SELECT DISTINCT substr(ts,1,10) AS d FROM provider_call_log p
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM provider_call_log_daily r WHERE r.day = substr(p.ts,1,10)
+                    )
+                    ORDER BY d
+                    """
                 )
             ]
         for day in days:

@@ -24,6 +24,7 @@ import logging
 import math
 import os
 import random
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Coroutine
@@ -32,7 +33,15 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-logger = logging.getLogger(__name__)
+
+def _is_recycled_conn_error(exc: BaseException) -> bool:
+    """True when the error is fallout from recycle_db() closing this thread's
+    shared connection mid-task. All 8 async crawl workers share ONE
+    thread-local conn, so one sibling's busy-error recycle closes it under
+    every in-flight task; without the retry in process_task those tasks were
+    checkpointed FAILED ('Cannot operate on a closed database' cascade,
+    2026-12-05: ~40 tasks + the whole job lost in 90 seconds)."""
+    return isinstance(exc, sqlite3.ProgrammingError) and "closed database" in str(exc)
 
 API_URL = "https://api.scraper.tech/searchmaps.php"
 DEFAULT_ZOOMS = [10, 11, 12]
@@ -430,91 +439,108 @@ async def run_crawl(
                         api_attempts += units
                     return ok
 
-                try:
-                    if charge is not None:
-                        items = await _fetch_one(
-                            client, query, center, zoom, semaphore, cancelled_jobs, job_id,
-                            charge=_charge,
-                        )
-                    else:
-                        items = await _fetch_one(
-                            client, query, center, zoom, semaphore, cancelled_jobs, job_id,
-                        )
-
-                    # Check for cancellation after HTTP request
-                    if await is_cancelled():
-                        logger.info("[job %s] Job cancelled after HTTP request, processing partial results", job_id[:8])
-                        # Process what we got and then stop
-                        if items:
-                            rows_to_write: list[dict[str, Any]] = []
-                            for item in items:
-                                flat = flatten_item(item, center, zoom, query, radius_km)
-                                if flat is None:
-                                    continue
-                                if expected_types and not matches_expected_types(item, expected_types):
-                                    continue
-                                key = flat["dedupe_key"]
-                                if key not in seen_keys:
-                                    seen_keys[key] = True
-                                    rows_to_write.append(flat)
-
-                            if rows_to_write:
-                                async with write_lock:
-                                    writer.writerows(rows_to_write)
-                                    csv_file.flush()
-
-                            new_results = len(rows_to_write)
-                            logger.info(
-                                "[job %s] task %d/%d (CANCELLED): %s zoom=%d → %d results before cancellation",
-                                job_id[:8], task_seq + 1, len(tasks), center["name"], zoom, new_results,
+                # One retry for DB-transient errors: a sibling's busy-error
+                # recycle can close the shared thread-local conn mid-task
+                # (see _is_recycled_conn_error). The next get_db() reconnects,
+                # so a single retry recovers the task instead of permanently
+                # checkpointing it FAILED (2026-12-05 cascade).
+                for _db_attempt in (1, 2):
+                    try:
+                        if charge is not None:
+                            items = await _fetch_one(
+                                client, query, center, zoom, semaphore, cancelled_jobs, job_id,
+                                charge=_charge,
                             )
-                        raise RuntimeError(f"Job {job_id} was cancelled")
+                        else:
+                            items = await _fetch_one(
+                                client, query, center, zoom, semaphore, cancelled_jobs, job_id,
+                            )
 
-                    rows_to_write: list[dict[str, Any]] = []
+                        # Check for cancellation after HTTP request
+                        if await is_cancelled():
+                            logger.info("[job %s] Job cancelled after HTTP request, processing partial results", job_id[:8])
+                            # Process what we got and then stop
+                            if items:
+                                rows_to_write: list[dict[str, Any]] = []
+                                for item in items:
+                                    flat = flatten_item(item, center, zoom, query, radius_km)
+                                    if flat is None:
+                                        continue
+                                    if expected_types and not matches_expected_types(item, expected_types):
+                                        continue
+                                    key = flat["dedupe_key"]
+                                    if key not in seen_keys:
+                                        seen_keys[key] = True
+                                        rows_to_write.append(flat)
 
-                    for item in items:
-                        flat = flatten_item(item, center, zoom, query, radius_km)
-                        if flat is None:
+                                if rows_to_write:
+                                    async with write_lock:
+                                        writer.writerows(rows_to_write)
+                                        csv_file.flush()
+
+                                new_results = len(rows_to_write)
+                                logger.info(
+                                    "[job %s] task %d/%d (CANCELLED): %s zoom=%d → %d results before cancellation",
+                                    job_id[:8], task_seq + 1, len(tasks), center["name"], zoom, new_results,
+                                )
+                            raise RuntimeError(f"Job {job_id} was cancelled")
+
+                        rows_to_write: list[dict[str, Any]] = []
+
+                        for item in items:
+                            flat = flatten_item(item, center, zoom, query, radius_km)
+                            if flat is None:
+                                continue
+                            if expected_types and not matches_expected_types(item, expected_types):
+                                continue
+                            key = flat["dedupe_key"]
+                            if key not in seen_keys:
+                                seen_keys[key] = True
+                                rows_to_write.append(flat)
+
+                        if rows_to_write:
+                            async with write_lock:
+                                writer.writerows(rows_to_write)
+                                csv_file.flush()
+
+                        new_results = len(rows_to_write)
+                        logger.info(
+                            "[job %s] task %d/%d: %s zoom=%d → %d new results",
+                            job_id[:8], task_seq + 1, len(tasks), center["name"], zoom, new_results,
+                        )
+                        break
+                    except QuotaPausedError:
+                        # Allowance ran out. If attempts were already charged for
+                        # this task they settle as a failed attempt below. If NOT
+                        # (a sibling exhausted the gate between our check and the
+                        # first charge), the task must NOT checkpoint — it never
+                        # dispatched, so it stays pending for the resume.
+                        task_failed = True
+                        if quota_gate is not None:
+                            quota_gate.exhausted = True
+                        logger.warning(
+                            "[job %s] task %d/%d quota-paused mid-retry: %s zoom=%d (%d attempt(s) already charged)",
+                            job_id[:8], task_seq + 1, len(tasks), center["name"], zoom, api_attempts,
+                        )
+                        if api_attempts == 0:
+                            return 0
+                        break
+                    except Exception as e:
+                        from shared.db import is_busy_error, recycle_db
+                        if _db_attempt == 1 and (is_busy_error(e) or _is_recycled_conn_error(e)):
+                            if is_busy_error(e):
+                                recycle_db(f"crawler task busy error: {e}")
+                            logger.warning(
+                                "[job %s] task %d/%d transient DB error (%s) — retrying once on a fresh connection",
+                                job_id[:8], task_seq + 1, len(tasks), e,
+                            )
                             continue
-                        if expected_types and not matches_expected_types(item, expected_types):
-                            continue
-                        key = flat["dedupe_key"]
-                        if key not in seen_keys:
-                            seen_keys[key] = True
-                            rows_to_write.append(flat)
-
-                    if rows_to_write:
-                        async with write_lock:
-                            writer.writerows(rows_to_write)
-                            csv_file.flush()
-
-                    new_results = len(rows_to_write)
-                    logger.info(
-                        "[job %s] task %d/%d: %s zoom=%d → %d new results",
-                        job_id[:8], task_seq + 1, len(tasks), center["name"], zoom, new_results,
-                    )
-
-                except QuotaPausedError:
-                    # Allowance ran out. If attempts were already charged for
-                    # this task they settle as a failed attempt below. If NOT
-                    # (a sibling exhausted the gate between our check and the
-                    # first charge), the task must NOT checkpoint — it never
-                    # dispatched, so it stays pending for the resume.
-                    task_failed = True
-                    if quota_gate is not None:
-                        quota_gate.exhausted = True
-                    logger.warning(
-                        "[job %s] task %d/%d quota-paused mid-retry: %s zoom=%d (%d attempt(s) already charged)",
-                        job_id[:8], task_seq + 1, len(tasks), center["name"], zoom, api_attempts,
-                    )
-                    if api_attempts == 0:
-                        return 0
-                except Exception as e:
-                    task_failed = True
-                    logger.error(
-                        "[job %s] task %d/%d FAILED: %s zoom=%d — %s",
-                        job_id[:8], task_seq + 1, len(tasks), center["name"], zoom, e,
-                    )
+                        task_failed = True
+                        logger.error(
+                            "[job %s] task %d/%d FAILED: %s zoom=%d — %s",
+                            job_id[:8], task_seq + 1, len(tasks), center["name"], zoom, e,
+                        )
+                        break
 
                 try:
                     await on_progress({

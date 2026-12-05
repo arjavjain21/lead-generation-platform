@@ -285,8 +285,18 @@ async def runtime_guard_loop(interval_seconds: float = GUARD_POLL_SECONDS) -> No
         try:
             from scraper import routes as scraper_routes
             from shared.auto_resume import maybe_auto_resume_scraper_jobs
+            from enrichment import routes as enrichment_routes
 
             scraper_routes.cleanup_stale_jobs()
+            # Enrichment ghost reap (2026-12-05): cleanup_stale_jobs for
+            # enrichment jobs ran ONLY at web-worker boot, so a dead
+            # enrichment job could sit status='running' with a stale
+            # heartbeat until some worker happened to recycle (observed
+            # 16h, job 5abf6e41 → three stale_jobs alerts). Heartbeat rule
+            # is identical (>2min = dead). Reap-only — enrichment
+            # auto-resume deliberately stays on the web-worker boot path
+            # (enrichment pipelines run in web workers, not the runner).
+            enrichment_routes.cleanup_stale_jobs()
             await maybe_auto_resume_scraper_jobs()
             # PR3 (2026-12-04): continue quota-paused jobs once allowance
             # exists (post-reset or after an admin raise).
