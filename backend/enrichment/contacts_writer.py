@@ -865,6 +865,13 @@ async def retry_outbox(
 
     async with httpx.AsyncClient(timeout=30.0) as client:
         for row in rows:
+            # Re-fetch per row (2026-12-06): the network awaits below can
+            # straddle a sibling task's recycle_db() on this thread (the
+            # outbox drainer also runs inside the runner alongside scraper
+            # jobs), which would close the conn captured above and fail every
+            # subsequent row with 'Cannot operate on a closed database'.
+            # get_db() returns the live thread-local — a no-op when healthy.
+            conn = db.get_db()
             try:
                 body = json.loads(row["payload_json"])
             except Exception as exc:

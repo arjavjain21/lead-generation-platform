@@ -2276,9 +2276,16 @@ async def _run_job(
             sig.clear()
 
     try:
-        # Create database-based cancellation checker for cross-worker compatibility
+        # Create database-based cancellation checker for cross-worker compatibility.
+        # Abandoned-aware (2026-12-06): the stale-reaper marks heartbeat-dead
+        # jobs 'abandoned' and auto-resume starts a child — the OLD worker,
+        # if it was merely stalled (event-loop freeze) and later recovers,
+        # must fence itself off instead of double-crawling the remaining
+        # tasks next to the child (duplicate quota spend + interleaved
+        # checkpoints). Enrichment pipelines already used the abandoned-aware
+        # variant; the crawler checked 'cancelled' only.
         def check_cancelled_db(jid: str) -> bool:
-            return store.is_job_cancelled(jid)
+            return store.is_job_cancelled_or_abandoned(jid)
 
         store.set_runner_phase(job_id, "crawling")
         crawl_task = asyncio.create_task(crawler_module.run_crawl(
