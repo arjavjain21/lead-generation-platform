@@ -26,10 +26,29 @@ def _now() -> str:
 
 
 class JobStoreBase:
-    """Base class for job operations shared across scraper and enrichment."""
+    """Base class for job operations shared across scraper and enrichment.
+
+    Connection lifecycle (2026-12-06): stores live for the duration of a job,
+    but a job's thread-local connection may be closed underneath them —
+    db.recycle_db() closes the conn shared by ALL async tasks on the thread
+    whenever any one of them hits a BUSY error. A conn captured in __init__
+    then goes stale, and every later store call raised 'Cannot operate on a
+    closed database' (2026-12-05 cascade: store.is_job_cancelled runs in every
+    crawl task's cancellation check → ~40 tasks checkpointed FAILED in 90s).
+    `conn` is therefore resolved per access: an explicitly injected conn
+    (tests own its lifetime) is used as-is; otherwise the LIVE thread-local
+    is fetched, which transparently reconnects after a recycle.
+    """
 
     def __init__(self, conn: Optional[sqlite3.Connection] = None):
-        self.conn = conn or db.get_db()
+        self._injected_conn = conn
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        """The connection to use for the next statement (see class docstring)."""
+        if self._injected_conn is not None:
+            return self._injected_conn
+        return db.get_db()
 
     def create_job(
         self,
