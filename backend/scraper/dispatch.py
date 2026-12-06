@@ -56,6 +56,16 @@ MAX_CONCURRENT_SCRAPER_JOBS = int(os.getenv("MAX_CONCURRENT_SCRAPER_JOBS", "6"))
 # How many oldest queued jobs the quota-aware claim inspects per tick (PR2).
 CLAIM_SCAN = int(os.getenv("SCRAPER_CLAIM_SCAN", "25"))
 
+# Lane reservation (2026-12-06, D7 queue-fairness): a job with more tasks
+# than this is a "giant" (observed: user sweeps of 88,638 tasks running
+# 12-24h). While ANY giant is running, giants are skipped in the claim scan
+# so they can hold at most ONE slot — with MAX_CONCURRENT_SCRAPER_JOBS=2
+# that guarantees interactive jobs a lane (the 2026-12-04/05 incident: a
+# 12.5h sweep starved 40 small jobs for the queue's only slot). Small jobs
+# are never skipped, so giants can't be starved either: they get the slot
+# back as soon as no giant holds one. Set 0 to disable (pure FIFO).
+BIG_JOB_TASKS = int(os.getenv("SCRAPER_BIG_JOB_TASKS", "5000"))
+
 # Per-worker cap. Without this, one worker's poll loop could claim every free
 # slot in a burst and recreate the single-process pileup (2026-08-24).
 SCRAPER_JOBS_PER_WORKER = int(os.getenv("SCRAPER_JOBS_PER_WORKER", "2"))
@@ -99,8 +109,20 @@ def claim_next_queued_scraper_job() -> str | None:
     if count_running_scraper_jobs() >= MAX_CONCURRENT_SCRAPER_JOBS:
         return None
 
+    # Lane reservation: while a giant is running, giants wait (see
+    # BIG_JOB_TASKS). One DB round-trip; skip when disabled or slot-free.
+    giant_running = False
+    if BIG_JOB_TASKS > 0:
+        row = conn.execute(
+            """SELECT 1 FROM jobs
+               WHERE job_type='scraper' AND status='running'
+                 AND COALESCE(total_tasks, 0) > ? LIMIT 1""",
+            (BIG_JOB_TASKS,),
+        ).fetchone()
+        giant_running = row is not None
+
     rows = conn.execute(
-        """SELECT j.job_id, j.user_id, u.is_admin
+        """SELECT j.job_id, j.user_id, u.is_admin, COALESCE(j.total_tasks, 0) AS total_tasks
            FROM jobs j LEFT JOIN users u ON u.user_id = j.user_id
            WHERE j.job_type='scraper' AND j.status='queued'
            ORDER BY j.created_at ASC LIMIT ?""",
@@ -111,6 +133,8 @@ def claim_next_queued_scraper_job() -> str | None:
 
     job_id = None
     for row in rows:
+        if giant_running and int(row["total_tasks"] or 0) > BIG_JOB_TASKS:
+            continue  # giant lane occupied — keep scanning for an interactive job
         if row["is_admin"]:
             job_id = row["job_id"]
             break

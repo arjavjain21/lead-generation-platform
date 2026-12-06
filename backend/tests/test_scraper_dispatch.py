@@ -510,3 +510,63 @@ class TestConftestGuard:
         monkeypatch.delenv("ENABLE_STARTUP_REAPERS", raising=False)
         val = os.environ.get("ENABLE_STARTUP_REAPERS", "true").lower() in ("1", "true", "yes")
         assert val is True
+
+
+# ---------------------------------------------------------------------------
+# Lane reservation (2026-12-06, D7 queue fairness): while a giant runs,
+# giants wait — interactive jobs always have a lane.
+# ---------------------------------------------------------------------------
+
+class TestGiantLaneReservation:
+    def _set_tasks(self, conn, job_id, total_tasks):
+        conn.execute("UPDATE jobs SET total_tasks=? WHERE job_id=?", (total_tasks, job_id))
+        conn.commit()
+
+    def test_giant_running_small_claimed_over_older_giant(self, temp_db):
+        """The Dec-4/05 incident shape: giant occupies the only slot; an even
+        older giant must NOT take the second lane ahead of a newer small job."""
+        from scraper import dispatch
+        _insert_job(temp_db, "giant-running", status="running")
+        self._set_tasks(temp_db, "giant-running", 88638)
+        _insert_job(temp_db, "giant-queued", created_age=7200)
+        self._set_tasks(temp_db, "giant-queued", 88638)
+        _insert_job(temp_db, "small-interactive", created_age=60)
+        assert dispatch.claim_next_queued_scraper_job() == "small-interactive"
+        # giant still queued, untouched
+        row = temp_db.execute("SELECT status FROM jobs WHERE job_id='giant-queued'").fetchone()
+        assert row["status"] == "queued"
+
+    def test_giant_running_only_giants_queued_waits(self, temp_db):
+        from scraper import dispatch
+        _insert_job(temp_db, "giant-running", status="running")
+        self._set_tasks(temp_db, "giant-running", 20000)
+        _insert_job(temp_db, "giant-queued", created_age=600)
+        self._set_tasks(temp_db, "giant-queued", 20000)
+        assert dispatch.claim_next_queued_scraper_job() is None
+
+    def test_no_giant_running_giant_claimed_normally(self, temp_db):
+        from scraper import dispatch
+        _insert_job(temp_db, "small-running", status="running")
+        _insert_job(temp_db, "giant-queued", created_age=600)
+        self._set_tasks(temp_db, "giant-queued", 88638)
+        assert dispatch.claim_next_queued_scraper_job() == "giant-queued"
+
+    def test_giant_lane_freed_when_giant_finishes(self, temp_db):
+        from scraper import dispatch
+        _insert_job(temp_db, "giant-running", status="running")
+        self._set_tasks(temp_db, "giant-running", 88638)
+        _insert_job(temp_db, "giant-queued", created_age=600)
+        self._set_tasks(temp_db, "giant-queued", 88638)
+        assert dispatch.claim_next_queued_scraper_job() is None
+        temp_db.execute("UPDATE jobs SET status='done' WHERE job_id='giant-running'")
+        temp_db.commit()
+        assert dispatch.claim_next_queued_scraper_job() == "giant-queued"
+
+    def test_threshold_zero_disables_reservation(self, temp_db, monkeypatch):
+        from scraper import dispatch
+        monkeypatch.setattr(dispatch, "BIG_JOB_TASKS", 0)
+        _insert_job(temp_db, "giant-running", status="running")
+        self._set_tasks(temp_db, "giant-running", 88638)
+        _insert_job(temp_db, "giant-queued", created_age=600)
+        self._set_tasks(temp_db, "giant-queued", 88638)
+        assert dispatch.claim_next_queued_scraper_job() == "giant-queued"
